@@ -20,10 +20,12 @@ mod identity;
 mod isotp;
 mod lifecycle;
 mod mqtt_tls;
+mod noise;
 mod pairing;
 mod phone_trust;
 mod requirements;
 mod routing;
+mod secure_channel;
 #[cfg(debug_assertions)]
 mod simulation;
 mod types;
@@ -156,6 +158,22 @@ pub use identity::{
     encode_device_identity, reset_device_identity_for_tests, restore_device_identity,
 };
 
+// Secure channel (sessions over any transport)
+pub use noise::NoiseError;
+#[cfg(any(test, feature = "test-utils"))]
+pub use noise::initiator::{Initiator, InitiatorSession};
+#[cfg(any(test, feature = "test-utils"))]
+pub use secure_channel::on_handshake_init_for_tests;
+pub use secure_channel::{
+    ChannelLink, FRAME_HANDSHAKE_INIT, FRAME_HANDSHAKE_RESPONSE, FRAME_HEADER_BYTES,
+    FRAME_TRANSPORT, FRAME_UNKNOWN_SESSION, FrameOutcome, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
+    MAX_PLAINTEXT_BYTES, MAX_SESSION_MESSAGES, MAX_SESSION_MS, MAX_SESSIONS,
+    MAX_SESSIONS_PER_CLIENT, PROLOGUE_LABEL, REPLAY_WINDOW, SECURE_TX_CHANNEL, SESSION_BYTES,
+    SESSION_IDLE_TIMEOUT_MS, SessionHandle, TRANSPORT_HEADER_BYTES, close_link,
+    expire_secure_sessions, is_session_open, on_frame, process_secure_frame,
+    reset_secure_channel_for_tests, seal, secure_session_count,
+};
+
 // Pairing registry
 pub use pairing::{
     add_paired_phone, ble_max_bonded_phones, clear_paired_phones, is_phone_paired,
@@ -191,8 +209,9 @@ pub use dedupe::{
 
 // Dispatch tasks
 pub use dispatch::{
-    handle_ble_message, handle_mqtt_message, process_ble_commands_task, process_mqtt_commands_task,
-    reset_ble_controller_lease_for_tests, set_ble_controller_lease_ttl_s,
+    handle_ble_message, handle_mqtt_message, handle_secure_message, process_ble_commands_task,
+    process_mqtt_commands_task, reset_ble_controller_lease_for_tests,
+    set_ble_controller_lease_ttl_s,
 };
 
 // Routing tasks

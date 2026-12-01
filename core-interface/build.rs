@@ -13,6 +13,7 @@ fn main() -> Result<()> {
 
     generate_ble_transport_constants()?;
     generate_phone_validation_constants()?;
+    generate_secure_channel_constants()?;
 
     Ok(())
 }
@@ -197,4 +198,110 @@ fn parse_uuid(uuid: &str, field: &str) -> u128 {
     );
     u128::from_str_radix(&hex, 16)
         .unwrap_or_else(|_| panic!("transport.toml {field} is not valid hex: {uuid}"))
+}
+
+/// The secure channel's constants (`[secure_channel]`, docs/secure-channel.md), for
+/// `secure_channel.rs`, `identity.rs` and `client_keys.rs`.
+fn generate_secure_channel_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let section = transport.get("secure_channel").unwrap_or_else(|| {
+        panic!("transport.toml is missing [secure_channel]; update the contracts submodule")
+    });
+    let int = |key: &str| {
+        section
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer secure_channel.{key}"))
+    };
+    let string = |key: &str| {
+        section
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("transport.toml is missing string secure_channel.{key}"))
+            .to_string()
+    };
+    // The wire layout is implemented by hand: a change has to change the code too.
+    assert_eq!(
+        string("protocol"),
+        "Noise_IK_25519_ChaChaPoly_BLAKE2s",
+        "secure_channel.protocol changed; update core_interface::noise"
+    );
+    assert!(
+        int("frame_type_handshake_init") == 1
+            && int("frame_type_handshake_response") == 2
+            && int("frame_type_transport") == 3
+            && int("frame_type_unknown_session") == 5
+            && int("session_id_bytes") == 4
+            && int("counter_bytes") == 8
+            && int("stream_length_prefix_bytes") == 2,
+        "transport.toml secure_channel frame layout changed; update core_interface::secure_channel"
+    );
+    let key_id_bytes = int("key_id_bytes");
+    assert!(
+        (1..=32).contains(&key_id_bytes),
+        "secure_channel.key_id_bytes out of range"
+    );
+    let replay_window = int("replay_window");
+    assert!(
+        (1..=64).contains(&replay_window),
+        "secure_channel.replay_window must fit a 64-bit bitmap"
+    );
+    let max_plaintext_bytes = int("max_plaintext_bytes");
+    // A frame (13-byte header, 16-byte tag) must fit the 2-byte stream length prefix.
+    assert!(
+        max_plaintext_bytes > 0 && max_plaintext_bytes + 29 <= 0xFFFF,
+        "secure_channel.max_plaintext_bytes out of range"
+    );
+    let max_sessions = int("max_sessions");
+    let max_sessions_per_client = int("max_sessions_per_client");
+    assert!(
+        (1..=255).contains(&max_sessions) && (1..=max_sessions).contains(&max_sessions_per_client),
+        "secure_channel session limits out of range"
+    );
+    let idle_timeout_seconds = int("idle_timeout_seconds");
+    let max_session_seconds = int("max_session_seconds");
+    let max_session_messages = int("max_session_messages");
+    let handshake_timeout_ms = int("handshake_timeout_ms");
+    let max_client_label_bytes = int("max_client_label_bytes");
+    assert!(
+        idle_timeout_seconds > 0
+            && max_session_seconds > 0
+            && max_session_messages > 0
+            && handshake_timeout_ms > 0
+            && (0..=255).contains(&max_client_label_bytes),
+        "secure_channel timeouts and limits out of range"
+    );
+    let prologue_label = string("prologue_label");
+
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("secure_channel.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// Start of the prologue, before a 0x00 byte and the device key ID.\n\
+             pub const PROLOGUE_LABEL: &[u8] = b{prologue_label:?};\n\
+             /// Bytes of the device key ID, before hex.\n\
+             pub const DEVICE_KEY_ID_BYTES: usize = {key_id_bytes};\n\
+             /// Transport frames accepted behind the highest counter seen.\n\
+             pub const REPLAY_WINDOW: u64 = {replay_window};\n\
+             /// Largest plaintext of one transport frame.\n\
+             pub const MAX_PLAINTEXT_BYTES: usize = {max_plaintext_bytes};\n\
+             /// Sessions the device keeps at once.\n\
+             pub const MAX_SESSIONS: usize = {max_sessions};\n\
+             /// Sessions one client may have at once.\n\
+             pub const MAX_SESSIONS_PER_CLIENT: usize = {max_sessions_per_client};\n\
+             /// A session without a valid transport frame for this long ends.\n\
+             pub const SESSION_IDLE_TIMEOUT_MS: u64 = {idle_timeout_seconds} * 1_000;\n\
+             /// A session ends this long after its handshake.\n\
+             pub const MAX_SESSION_MS: u64 = {max_session_seconds} * 1_000;\n\
+             /// A session ends after this many transport frames in one direction.\n\
+             pub const MAX_SESSION_MESSAGES: u64 = {max_session_messages};\n\
+             /// How long a client waits for the handshake response.\n\
+             pub const HANDSHAKE_TIMEOUT_MS: u64 = {handshake_timeout_ms};\n\
+             /// Longest client label, in UTF-8 bytes.\n\
+             pub const MAX_CLIENT_LABEL_BYTES: usize = {max_client_label_bytes};\n"
+        ),
+    )
 }

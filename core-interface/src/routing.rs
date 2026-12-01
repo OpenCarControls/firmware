@@ -69,33 +69,40 @@ static MQTT_LINK: Link = Link {
     generation: AtomicU32::new(0),
 };
 
-fn link(transport: Transport) -> &'static Link {
+/// The link of BLE or MQTT. A secure channel session has no link of its own: it is open
+/// while the session is (see `secure_channel.rs`).
+fn link(transport: Transport) -> Option<&'static Link> {
     match transport {
-        Transport::Ble => &BLE_LINK,
-        Transport::Mqtt => &MQTT_LINK,
+        Transport::Ble => Some(&BLE_LINK),
+        Transport::Mqtt => Some(&MQTT_LINK),
+        Transport::Secure(_) => None,
     }
 }
 
 fn tx_channel(
     transport: Transport,
-) -> &'static Channel<CriticalSectionRawMutex, proto::DeviceToApp, 4> {
+) -> Option<&'static Channel<CriticalSectionRawMutex, proto::DeviceToApp, 4>> {
     match transport {
-        Transport::Ble => &BLE_TX_CHANNEL,
-        Transport::Mqtt => &MQTT_TX_CHANNEL,
+        Transport::Ble => Some(&BLE_TX_CHANNEL),
+        Transport::Mqtt => Some(&MQTT_TX_CHANNEL),
+        Transport::Secure(_) => None,
     }
 }
 
 /// Called by the board's transport driver when its link comes up (a phone
 /// connected, the MQTT session is ready) and when it goes down. Going down clears
-/// that transport's TX queue.
+/// that transport's TX queue. Ignored for a secure channel session, which opens and ends
+/// with the channel.
 pub fn set_link_up(transport: Transport, up: bool) {
-    let link = link(transport);
+    let (Some(link), Some(channel)) = (link(transport), tx_channel(transport)) else {
+        return;
+    };
     if up {
         link.up.store(true, Ordering::Relaxed);
     } else {
         link.up.store(false, Ordering::Relaxed);
         link.generation.fetch_add(1, Ordering::Relaxed);
-        while tx_channel(transport).try_receive().is_ok() {}
+        while channel.try_receive().is_ok() {}
         if matches!(transport, Transport::Ble) {
             crate::phone_trust::set_ble_peer(None);
         }
@@ -104,22 +111,34 @@ pub fn set_link_up(transport: Transport, up: bool) {
 
 /// Whether the board reported `transport`'s link as up.
 pub fn is_link_up(transport: Transport) -> bool {
-    link(transport).up.load(Ordering::Relaxed)
+    match (transport, link(transport)) {
+        (Transport::Secure(session), _) => crate::secure_channel::is_session_open(session),
+        (_, Some(link)) => link.up.load(Ordering::Relaxed),
+        (_, None) => false,
+    }
 }
 
 /// Queues `msg` on `transport`'s TX queue without waiting. Dropped if the link is
 /// down or the queue is full. Returns whether it was queued.
 pub(crate) fn try_send_to(transport: Transport, msg: proto::DeviceToApp) -> bool {
-    is_link_up(transport) && tx_channel(transport).try_send(msg).is_ok()
+    match (transport, tx_channel(transport)) {
+        (Transport::Secure(session), _) => crate::secure_channel::try_queue(session, msg),
+        (_, Some(channel)) => is_link_up(transport) && channel.try_send(msg).is_ok(),
+        (_, None) => false,
+    }
 }
 
 /// Queues `msg` on `transport`'s TX queue, waiting for room while the link stays
 /// up. Dropped if the link is down, or goes down before there is room. Returns
 /// whether it was queued. A waiting send is woken by any receive, including the
 /// clear in [`set_link_up`], so it can never outlive the peer it was meant for.
+///
+/// A secure channel session never waits: its queue is drained by whichever transport
+/// carries it, and a stalled one must not stall the dispatcher (see [`try_send_to`]).
 pub(crate) async fn send_to(transport: Transport, msg: proto::DeviceToApp) -> bool {
-    let link = link(transport);
-    let channel = tx_channel(transport);
+    let (Some(link), Some(channel)) = (link(transport), tx_channel(transport)) else {
+        return try_send_to(transport, msg);
+    };
     let generation = link.generation.load(Ordering::Relaxed);
     let mut msg = Some(msg);
     core::future::poll_fn(|cx| {

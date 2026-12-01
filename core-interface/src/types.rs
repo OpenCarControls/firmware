@@ -4,10 +4,13 @@ use alloc::vec::Vec;
 
 /// Identifies which transport protocol an inbound command arrived on, allowing
 /// the vehicle task to route the response back to the same transport.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Ble,
     Mqtt,
+    /// A session of the secure channel, whichever transport carries its frames (see
+    /// `secure_channel.rs`). Its messages go to `SECURE_TX_CHANNEL`.
+    Secure(crate::secure_channel::SessionHandle),
 }
 
 /// A decoded inbound command payload forwarded to a vehicle task.
@@ -16,7 +19,8 @@ pub struct InboundCommand {
     pub message_id: u64,
     /// Which transport delivered this command.
     pub transport: Transport,
-    /// Optional transport-level device identifier (BLE source device).
+    /// The transport-verified sender: the BLE source device, or the secure channel
+    /// client's ID (a phone's `ble:` ID). Empty over MQTT.
     pub source_device_id: Vec<u8>,
     /// Raw encoded bytes of the vehicle-specific command proto message.
     pub bytes: Vec<u8>,

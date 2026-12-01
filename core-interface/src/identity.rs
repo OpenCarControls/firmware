@@ -20,8 +20,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::proto;
 
-/// Bytes of the device key ID, before hex: `secure_channel.key_id_bytes` (transport.toml).
-pub const DEVICE_KEY_ID_BYTES: usize = 10;
+pub use crate::secure_channel::DEVICE_KEY_ID_BYTES;
 
 /// Format version of the stored identity; an unknown one reads as no identity.
 const IDENTITY_FORMAT_VERSION: u8 = 1;
@@ -121,7 +120,6 @@ pub fn device_identity() -> Option<proto::DeviceIdentity> {
 }
 
 /// The device's static secret, for the secure channel's handshake.
-#[allow(dead_code)]
 pub(crate) fn device_static_secret() -> Option<StaticSecret> {
     IDENTITY.lock(|i| i.borrow().as_ref().map(|i| i.secret.clone()))
 }
