@@ -24,8 +24,7 @@ use embassy_sync::signal::Signal;
 
 use crate::proto;
 
-/// Longest label, in UTF-8 bytes: `secure_channel.max_client_label_bytes` (transport.toml).
-pub const MAX_CLIENT_LABEL_BYTES: usize = 32;
+pub use crate::secure_channel::MAX_CLIENT_LABEL_BYTES;
 
 /// Format version of [`encode_client_keys`]; an unknown one reads as no key.
 const CLIENT_KEYS_FORMAT_VERSION: u8 = 1;

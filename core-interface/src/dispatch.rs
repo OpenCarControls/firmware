@@ -51,9 +51,9 @@ async fn ble_controller_allows(source_device_id: &[u8], now_ms: u64) -> bool {
     false
 }
 
-async fn send_not_controller_response(message_id: u64) {
+async fn send_not_controller_response(transport: Transport, message_id: u64) {
     send_to(
-        Transport::Ble,
+        transport,
         proto::DeviceToApp {
             timestamp_ms: embassy_time::Instant::now().as_millis(),
             platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
@@ -338,10 +338,12 @@ fn not_validated_rejection(message_id: u64) -> proto::DeviceToApp {
     }
 }
 
-/// The checks a BLE vehicle command passes before it reaches the vehicle, in order: the
-/// device is read-write, the phone is validated, the phone holds the controller lease.
-/// Returns the command's authorization, or the rejection to answer with.
-async fn admit_ble_vehicle_command(
+/// The checks a vehicle command from a phone passes before it reaches the vehicle, in
+/// order: the device is read-write, the phone is validated, the phone holds the controller
+/// lease. The same over BLE and through the secure channel, where `source_device_id` is
+/// the client's authenticated ID. Returns the command's authorization, or the rejection
+/// to answer with.
+async fn admit_vehicle_command(
     message_id: u64,
     source_device_id: &[u8],
 ) -> Result<crate::can_tx::CommandAuthorization, Option<alloc::boxed::Box<proto::DeviceToApp>>> {
@@ -360,6 +362,49 @@ async fn admit_ble_vehicle_command(
     Ok(crate::can_tx::CommandAuthorization::new(
         source_device_id.to_vec(),
     ))
+}
+
+/// Which vehicle command channel a command goes to.
+#[derive(Clone, Copy)]
+enum VehicleCommand {
+    Basic,
+    Advanced,
+}
+
+/// Admits a vehicle command from a phone ([`admit_vehicle_command`]) and hands it to the
+/// vehicle, or answers the rejection on `transport`.
+async fn dispatch_vehicle_command(
+    transport: Transport,
+    kind: VehicleCommand,
+    message_id: u64,
+    source_device_id: Vec<u8>,
+    bytes: Vec<u8>,
+) {
+    let authorization = match admit_vehicle_command(message_id, &source_device_id).await {
+        Ok(authorization) => authorization,
+        Err(Some(rejection)) => {
+            send_to(transport, *rejection).await;
+            return;
+        }
+        Err(None) => {
+            send_not_controller_response(transport, message_id).await;
+            return;
+        }
+    };
+    let channel = match kind {
+        VehicleCommand::Basic => &BASIC_CMD_CHANNEL,
+        VehicleCommand::Advanced => &ADVANCED_CMD_CHANNEL,
+    };
+    channel
+        .sender()
+        .send(InboundCommand {
+            message_id,
+            transport,
+            source_device_id,
+            bytes,
+            authorization: Some(authorization),
+        })
+        .await;
 }
 
 pub async fn reset_ble_controller_lease_for_tests() {
@@ -495,52 +540,24 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
             None => {}
         },
         Some(proto::app_to_device::Payload::BasicCommandBytes(bytes)) => {
-            let authorization =
-                match admit_ble_vehicle_command(msg.message_id, &source_device_id).await {
-                    Ok(authorization) => authorization,
-                    Err(Some(rejection)) => {
-                        send_to(Transport::Ble, *rejection).await;
-                        return;
-                    }
-                    Err(None) => {
-                        send_not_controller_response(msg.message_id).await;
-                        return;
-                    }
-                };
-            BASIC_CMD_CHANNEL
-                .sender()
-                .send(InboundCommand {
-                    message_id: msg.message_id,
-                    transport: Transport::Ble,
-                    source_device_id,
-                    bytes,
-                    authorization: Some(authorization),
-                })
-                .await;
+            dispatch_vehicle_command(
+                Transport::Ble,
+                VehicleCommand::Basic,
+                msg.message_id,
+                source_device_id,
+                bytes,
+            )
+            .await;
         }
         Some(proto::app_to_device::Payload::AdvancedCommandBytes(bytes)) => {
-            let authorization =
-                match admit_ble_vehicle_command(msg.message_id, &source_device_id).await {
-                    Ok(authorization) => authorization,
-                    Err(Some(rejection)) => {
-                        send_to(Transport::Ble, *rejection).await;
-                        return;
-                    }
-                    Err(None) => {
-                        send_not_controller_response(msg.message_id).await;
-                        return;
-                    }
-                };
-            ADVANCED_CMD_CHANNEL
-                .sender()
-                .send(InboundCommand {
-                    message_id: msg.message_id,
-                    transport: Transport::Ble,
-                    source_device_id,
-                    bytes,
-                    authorization: Some(authorization),
-                })
-                .await;
+            dispatch_vehicle_command(
+                Transport::Ble,
+                VehicleCommand::Advanced,
+                msg.message_id,
+                source_device_id,
+                bytes,
+            )
+            .await;
         }
         // Heartbeat is an MQTT-only concept — silently ignored on BLE.
         Some(proto::app_to_device::Payload::Heartbeat(_)) => {}
@@ -638,4 +655,45 @@ pub async fn process_mqtt_commands_task() {
     loop {
         handle_mqtt_message(receiver.receive().await).await;
     }
+}
+
+// ── Secure channel dispatcher ─────────────────────────────────────────────────
+
+/// Processes a single `AppToDevice` that a secure channel session carried
+/// (`secure_channel.rs`), already stamped with its client's ID as `source_device_id`.
+/// Permissions follow the authenticated client, not the transport:
+/// - `basic_command_bytes` / `advanced_command_bytes` → the same checks as the same phone
+///   over BLE (read-only, validated for this car, controller lease), then
+///   `BASIC_CMD_CHANNEL` / `ADVANCED_CMD_CHANNEL` with the command's authorization. The
+///   response goes back through the session (`Transport::Secure`).
+/// - `system_command` → dropped: system commands need physical presence, so BLE only.
+/// - `heartbeat` → nothing (any frame already keeps the session alive).
+///
+/// Messages with a mismatched `platform_id` are dropped, and so are commands whose
+/// (client, `message_id`) pair was seen recently on any transport (see `dedupe.rs`).
+pub async fn handle_secure_message(
+    session: crate::secure_channel::SessionHandle,
+    msg: proto::AppToDevice,
+) {
+    if msg.platform_id != crate::PLATFORM_ID.load(Ordering::Relaxed)
+        || msg.source_device_id.is_empty()
+    {
+        return;
+    }
+    let transport = Transport::Secure(session);
+    let kind = match &msg.payload {
+        Some(proto::app_to_device::Payload::BasicCommandBytes(_)) => VehicleCommand::Basic,
+        Some(proto::app_to_device::Payload::AdvancedCommandBytes(_)) => VehicleCommand::Advanced,
+        // BLE only, or nothing to do.
+        _ => return,
+    };
+    if is_duplicate_command(&msg.source_device_id, msg.message_id) {
+        return;
+    }
+    let bytes = match msg.payload {
+        Some(proto::app_to_device::Payload::BasicCommandBytes(bytes))
+        | Some(proto::app_to_device::Payload::AdvancedCommandBytes(bytes)) => bytes,
+        _ => return,
+    };
+    dispatch_vehicle_command(transport, kind, msg.message_id, msg.source_device_id, bytes).await;
 }
