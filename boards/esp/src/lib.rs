@@ -129,6 +129,7 @@ mod hardware {
                 | Some(core_interface::proto::system_command::Action::StartPhoneValidation(_))
                 | Some(core_interface::proto::system_command::Action::SubmitPhoneValidationCode(_))
                 | Some(core_interface::proto::system_command::Action::CancelPhoneValidation(_))
+                | Some(core_interface::proto::system_command::Action::EnrollClientKey(_))
                 | None => {}
             }
         }

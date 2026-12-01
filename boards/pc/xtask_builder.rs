@@ -66,6 +66,13 @@ struct PcHardwareConfig {
     /// Where the phones validated in the car are kept (the ESP keeps them in flash).
     #[serde(default = "default_phone_validations_file")]
     phone_validations_file: String,
+    /// Where the device identity key of the secure channel is kept (the ESP keeps it in
+    /// flash). Deleting it gives the device a new identity: phones pair again.
+    #[serde(default = "default_device_identity_file")]
+    device_identity_file: String,
+    /// Where the clients' enrolled keys are kept (the ESP keeps them in flash).
+    #[serde(default = "default_client_keys_file")]
+    client_keys_file: String,
 }
 
 fn default_can_rw_approval_file() -> String {
@@ -74,6 +81,14 @@ fn default_can_rw_approval_file() -> String {
 
 fn default_phone_validations_file() -> String {
     "/tmp/opencar-phone-validations.txt".to_string()
+}
+
+fn default_device_identity_file() -> String {
+    "/tmp/opencar-device-identity.txt".to_string()
+}
+
+fn default_client_keys_file() -> String {
+    "/tmp/opencar-client-keys.txt".to_string()
 }
 
 pub struct Builder;
@@ -242,6 +257,8 @@ impl TargetBuilder for Builder {
              const BLE_PAIRED_PHONES_FILE: &str = \"{store_path}\";\n\
              const CAN_RW_APPROVAL_FILE: &str = \"{approval_path}\";\n\
              const PHONE_VALIDATIONS_FILE: &str = \"{validations_path}\";\n\
+             const DEVICE_IDENTITY_FILE: &str = \"{identity_path}\";\n\
+             const CLIENT_KEYS_FILE: &str = \"{client_keys_path}\";\n\
              const MQTT_CLIENT_ID: &str = \"{cid}\";\n\
              const MQTT_CMD_TOPIC: &str = \"{cmd_topic}\";\n\
              const MQTT_DATA_TOPIC: &str = \"{data_topic}\";\n\
@@ -257,6 +274,8 @@ impl TargetBuilder for Builder {
             store_path = paired_phones_file,
             approval_path = escape_rust_string(&pc_hw.can_rw_approval_file),
             validations_path = escape_rust_string(&pc_hw.phone_validations_file),
+            identity_path = escape_rust_string(&pc_hw.device_identity_file),
+            client_keys_path = escape_rust_string(&pc_hw.client_keys_file),
             cid = client_id,
             cmd_topic = mqtt_cmd_topic,
             data_topic = mqtt_data_topic,

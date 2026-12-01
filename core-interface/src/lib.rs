@@ -13,8 +13,10 @@ mod can_log;
 mod can_probe;
 mod can_tx;
 mod channels;
+mod client_keys;
 mod dedupe;
 mod dispatch;
+mod identity;
 mod isotp;
 mod lifecycle;
 mod mqtt_tls;
@@ -141,6 +143,17 @@ pub use availability::{
 pub use requirements::{
     ActivityClock, CommandError, CommandRequirements, Rejection, RepeatGuard, Requirement,
     Snapshot, rejection_response, respond_to_command, try_send_response,
+};
+
+// Secure channel keys (the device identity, the clients' keys)
+pub use client_keys::{
+    MAX_CLIENT_LABEL_BYTES, client_for_key, client_key_label, client_keys_to_store,
+    encode_client_keys, is_client_key_enrolled, reset_client_keys_for_tests, restore_client_keys,
+    try_take_client_keys_to_store,
+};
+pub use identity::{
+    DEVICE_IDENTITY_STORED_BYTES, DEVICE_KEY_ID_BYTES, device_identity, device_key_id,
+    encode_device_identity, reset_device_identity_for_tests, restore_device_identity,
 };
 
 // Pairing registry
