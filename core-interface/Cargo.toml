@@ -16,7 +16,7 @@ prost = { workspace = true }
 bytes = { workspace = true }
 portable-atomic = { workspace = true }
 # Hashes the car fingerprint for the read-write approval (no VIN stored in flash).
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [features]
 # `CommandAuthorization::for_tests`, for vehicle crate tests. Only enable it in
