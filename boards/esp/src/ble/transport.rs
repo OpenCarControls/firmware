@@ -256,6 +256,10 @@ mod hardware {
         if core_interface::restore_phone_validations(&validations) {
             log::info!("Phone validations: restored from flash");
         }
+        let client_keys = bond_store.load_client_keys().await;
+        if core_interface::restore_client_keys(&client_keys) {
+            log::info!("Client keys: restored from flash");
+        }
 
         let loaded_bonds = bond_store.load_bonds().await;
         crate::ble::boot_pairing::BONDS_LOADED.signal(loaded_bonds.len());
@@ -268,6 +272,18 @@ mod hardware {
                 return;
             }
         };
+
+        // The hardware RNG is a true random source once the radio runs, so a new identity
+        // is only made from here on.
+        let stored_identity = bond_store.load_device_identity().await;
+        if let Some(created) = core_interface::restore_device_identity(&stored_identity) {
+            log::info!("Device identity: created");
+            let _ = bond_store.store_device_identity(&created).await;
+        }
+        match core_interface::device_identity() {
+            Some(identity) => log::info!("Device identity: key ID {}", identity.key_id),
+            None => log::error!("Device identity: none, the secure channel is off"),
+        }
 
         let controller: ExternalController<_, 20> = ExternalController::new(connector);
         static HOST_RESOURCES: StaticCell<
@@ -295,7 +311,8 @@ mod hardware {
                 core_interface::add_paired_phone(&phone_device_id(&bond.identity.bd_addr.0)).await;
             }
         }
-        // A validation never outlives its phone's bond (a bond reset cleared them all).
+        // A validation, or a client key, never outlives its phone's bond (a bond reset
+        // cleared them all).
         core_interface::prune_phone_validations().await;
 
         let Host {
@@ -339,6 +356,9 @@ mod hardware {
                     if let Some(validations) = core_interface::try_take_phone_validations_to_store()
                     {
                         let _ = bond_store.store_phone_validations(&validations).await;
+                    }
+                    if let Some(keys) = core_interface::try_take_client_keys_to_store() {
+                        let _ = bond_store.store_client_keys(&keys).await;
                     }
 
                     let pairing_open = core_interface::is_pairing_window_open();
@@ -638,6 +658,9 @@ mod hardware {
         if let Some(validations) = core_interface::try_take_phone_validations_to_store() {
             let _ = bond_store.store_phone_validations(&validations).await;
         }
+        if let Some(keys) = core_interface::try_take_client_keys_to_store() {
+            let _ = bond_store.store_client_keys(&keys).await;
+        }
         log::warn!("SYSTEM: restarting");
         // Lets the BLE runner send a pending disconnect and the log drain.
         embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
@@ -782,9 +805,10 @@ mod hardware {
                 conn.next(),
                 BOND_OPS.receive(),
                 select(encryption_poll, wait_until(short_boot.clear_at)),
-                select(
+                select3(
                     core_interface::can_read_write_approval_to_store(),
                     core_interface::phone_validations_to_store(),
+                    core_interface::client_keys_to_store(),
                 ),
             )
             .await
@@ -796,14 +820,18 @@ mod hardware {
                     short_boot.clear(bond_store).await;
                     continue;
                 }
-                // Approvals and validations arrive over this connection, so persist them
-                // while it lasts.
-                Either4::Fourth(Either::First(approval)) => {
+                // Approvals, validations and client keys arrive over this connection, so
+                // persist them while it lasts.
+                Either4::Fourth(Either3::First(approval)) => {
                     let _ = bond_store.store_can_rw_approval(approval).await;
                     continue;
                 }
-                Either4::Fourth(Either::Second(validations)) => {
+                Either4::Fourth(Either3::Second(validations)) => {
                     let _ = bond_store.store_phone_validations(&validations).await;
+                    continue;
+                }
+                Either4::Fourth(Either3::Third(keys)) => {
+                    let _ = bond_store.store_client_keys(&keys).await;
                     continue;
                 }
                 Either4::Second(op) => {

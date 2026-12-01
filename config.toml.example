@@ -51,6 +51,11 @@ controller_lease_ttl_s = 15
 # can_rw_approval_file = "/tmp/opencar-can-rw-approval.txt"
 # Where the phones validated in the car are kept (the ESP keeps them in flash).
 # phone_validations_file = "/tmp/opencar-phone-validations.txt"
+# Where the device identity key of the secure channel is kept (the ESP keeps it in flash).
+# Deleting it gives the device a new identity: phones pair again.
+# device_identity_file = "/tmp/opencar-device-identity.txt"
+# Where the clients' enrolled keys are kept (the ESP keeps them in flash).
+# client_keys_file = "/tmp/opencar-client-keys.txt"
 
 [hardware.pc.ble]
 device_name = "OpenCar"

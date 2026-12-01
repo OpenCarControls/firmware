@@ -223,11 +223,31 @@ fn paired_phones_answer(source_device_id: &[u8], phones: Vec<Vec<u8>>) -> System
                 .map(|device_id| proto::PairedPhone {
                     trust: crate::phone_trust::phone_trust_level(&device_id) as i32,
                     is_requester: device_id.as_slice() == source_device_id,
+                    remote_key_enrolled: crate::client_keys::is_client_key_enrolled(&device_id),
+                    remote_key_label: crate::client_keys::client_key_label(&device_id),
                     device_id,
                 })
                 .collect(),
         },
     )))
+}
+
+// ── Client keys ───────────────────────────────────────────────────────────────
+
+/// Enrolls the sending phone's key for the secure channel (`client_keys.rs`). BLE only, from
+/// a validated phone; answered with the device identity.
+fn handle_enroll_client_key(
+    source_device_id: &[u8],
+    cmd: &proto::EnrollClientKeyCommand,
+) -> SystemAnswer {
+    use crate::client_keys::EnrollError;
+    match crate::client_keys::enroll_client_key(source_device_id, cmd) {
+        Ok(identity) => Ok(Some(proto::system_command_result::Result::DeviceIdentity(
+            identity,
+        ))),
+        Err(e @ EnrollError::NotValidated) => Err(Refusal::not_validated(e.message())),
+        Err(e) => Err(Refusal::failed(e.message())),
+    }
 }
 
 fn validation_refusal((error, data): crate::validation::Refused) -> Refusal {
@@ -363,6 +383,8 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///     a phone is validated for this car), and answered with a `CommandResponse`
 ///   - `list_paired_phones` and the phone validation commands → handled here and answered
 ///     with a `CommandResponse` carrying a `SystemCommandResult`
+///   - `enroll_client_key` → handled here (`client_keys.rs`), from a validated phone only
+///     (`REJECTED_NOT_VALIDATED` otherwise), answered with the device identity
 ///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
 ///     they would remove a validated phone and the sender isn't validated (answered with a
 ///     `REJECTED_NOT_VALIDATED` response)
@@ -464,6 +486,10 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 | proto::system_command::Action::CancelPhoneValidation(_)),
             ) => {
                 let result = handle_phone_validation(&source_device_id, action).await;
+                send_system_command_response(msg.message_id, result).await;
+            }
+            Some(proto::system_command::Action::EnrollClientKey(cmd)) => {
+                let result = handle_enroll_client_key(&source_device_id, &cmd);
                 send_system_command_response(msg.message_id, result).await;
             }
             None => {}
