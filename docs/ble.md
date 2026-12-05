@@ -74,7 +74,7 @@ Pairing is Just Works, so bonding during a pairing window doesn't prove the phon
 | Approved | device + car (`CarDigest`) | The platform's own frames that don't act on the car ([TX classes](can.md#tx-classes)) | The owner's CAN read-write approval, given once at first setup |
 | Validated | phone + car | Vehicle commands (every basic and advanced command) | An in-car action the vehicle defines |
 
-A vehicle command needs all three, plus the dev lock in development builds. The dispatcher refuses a command from a phone that isn't validated with `COMMAND_STATUS_CODE_REJECTED_NOT_VALIDATED`, after the read-only check, and hands the command it lets through a `CommandAuthorization` for its phone. The board's TX check reads the validation again when the command's frames are sent ([TX classes](can.md#tx-classes)). MQTT has no phone identity and never gets an authorization; when MQTT commands are authenticated (contracts#8), a phone will have to be validated in the car first.
+A vehicle command needs all three, plus the dev lock in development builds. The dispatcher refuses a command from a phone that isn't validated with `COMMAND_STATUS_CODE_REJECTED_NOT_VALIDATED`, after the read-only check, and hands the command it lets through a `CommandAuthorization` for its phone. The board's TX check reads the validation again when the command's frames are sent ([TX classes](can.md#tx-classes)). Plain MQTT has no phone identity and never gets an authorization. Through the [secure channel](architecture.md#secure-channel), a phone's commands carry its `ble:` ID and get exactly these checks and an authorization.
 
 **Validation session** (`validation.rs`), run by `core-interface` with methods from the vehicle:
 
