@@ -24,6 +24,7 @@ use proto::device_to_app::Payload as Out;
 
 const PLATFORM_ID: u32 = 0xDEAD_BEEF;
 const CAR: &[u8] = b"KNAC381AAP5000001";
+const OTHER_CAR: &[u8] = b"KNAC381AAP5000002";
 const OWNER: &[u8] = b"ble:\x01\x02\x03\x04\x05\x06";
 const SECOND: &[u8] = b"ble:\x0A\x0B\x0C\x0D\x0E\x0F";
 const OWNER_STATIC: [u8; 32] = [0x41; 32];
@@ -104,9 +105,18 @@ fn boot() {
     approve_can_read_write().unwrap();
     set_can_dev_write_unlocked(true).unwrap();
     assert!(!set_can_read_only(false));
+    // Enrolling needs a validated phone. Approving another car ends every validation but
+    // keeps the keys; back in this car only the owner validates again.
     assert!(validate_phone_for_tests(OWNER));
+    assert!(validate_phone_for_tests(SECOND));
     enroll(OWNER, OWNER_STATIC);
     enroll(SECOND, SECOND_STATIC);
+    assert!(confirm_car_fingerprint(OTHER_CAR));
+    approve_can_read_write().unwrap();
+    assert!(confirm_car_fingerprint(CAR));
+    approve_can_read_write().unwrap();
+    assert!(!set_can_read_only(false));
+    assert!(validate_phone_for_tests(OWNER));
     while BLE_TX_CHANNEL.try_receive().is_ok() {}
 }
 
