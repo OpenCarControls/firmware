@@ -9,7 +9,8 @@ pub enum Transport {
     Ble,
     Mqtt,
     /// A session of the secure channel, whichever transport carries its frames (see
-    /// `secure_channel.rs`). Its messages go to `SECURE_TX_CHANNEL`.
+    /// `secure_channel.rs`). Its messages go to its LAN connection's queue (`lan.rs`), or to
+    /// `SECURE_TX_CHANNEL` for the relay.
     Secure(crate::secure_channel::SessionHandle),
 }
 

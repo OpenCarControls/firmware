@@ -14,6 +14,7 @@ fn main() -> Result<()> {
     generate_ble_transport_constants()?;
     generate_phone_validation_constants()?;
     generate_secure_channel_constants()?;
+    generate_lan_constants()?;
 
     Ok(())
 }
@@ -265,12 +266,14 @@ fn generate_secure_channel_constants() -> Result<()> {
     let max_session_messages = int("max_session_messages");
     let handshake_timeout_ms = int("handshake_timeout_ms");
     let max_client_label_bytes = int("max_client_label_bytes");
+    let max_handshake_inits_per_second = int("max_handshake_inits_per_second");
     assert!(
         idle_timeout_seconds > 0
             && max_session_seconds > 0
             && max_session_messages > 0
             && handshake_timeout_ms > 0
-            && (0..=255).contains(&max_client_label_bytes),
+            && (0..=255).contains(&max_client_label_bytes)
+            && max_handshake_inits_per_second > 0,
         "secure_channel timeouts and limits out of range"
     );
     let prologue_label = string("prologue_label");
@@ -301,7 +304,96 @@ fn generate_secure_channel_constants() -> Result<()> {
              /// How long a client waits for the handshake response.\n\
              pub const HANDSHAKE_TIMEOUT_MS: u64 = {handshake_timeout_ms};\n\
              /// Longest client label, in UTF-8 bytes.\n\
-             pub const MAX_CLIENT_LABEL_BYTES: usize = {max_client_label_bytes};\n"
+             pub const MAX_CLIENT_LABEL_BYTES: usize = {max_client_label_bytes};\n\
+             /// Handshake inits processed per second at most, all transports together.\n\
+             pub const MAX_HANDSHAKE_INITS_PER_SECOND: u32 = {max_handshake_inits_per_second};\n"
+        ),
+    )
+}
+
+/// LAN direct's constants (`[lan]`, docs/lan.md in the contracts), for `lan.rs`.
+fn generate_lan_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let lan = transport.get("lan").unwrap_or_else(|| {
+        panic!("transport.toml is missing [lan]; update the contracts submodule")
+    });
+    let int = |table: &toml::Value, path: &str, key: &str| {
+        table
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer {path}.{key}"))
+    };
+    let string = |table: &toml::Value, path: &str, key: &str| {
+        table
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("transport.toml is missing string {path}.{key}"))
+            .to_string()
+    };
+    let mdns = lan
+        .get("mdns")
+        .expect("transport.toml is missing [lan.mdns]");
+    let udp = lan
+        .get("udp_discovery")
+        .expect("transport.toml is missing [lan.udp_discovery]");
+    let tcp_port = int(lan, "lan", "tcp_port");
+    let max_clients = int(lan, "lan", "max_clients");
+    let version = int(lan, "lan", "protocol_version");
+    let udp_port = int(udp, "lan.udp_discovery", "port");
+    let max_replies = int(udp, "lan.udp_discovery", "max_replies_per_second");
+    assert!(
+        (1..=0xFFFF).contains(&tcp_port) && (1..=0xFFFF).contains(&udp_port),
+        "transport.toml lan ports out of range"
+    );
+    assert!(
+        (1..=8).contains(&max_clients),
+        "transport.toml lan.max_clients out of range"
+    );
+    assert!(
+        (0..=255).contains(&version) && max_replies > 0,
+        "transport.toml lan.protocol_version or max_replies_per_second out of range"
+    );
+    // The probe and reply layouts are implemented by hand: a change has to change the code.
+    let probe_magic = string(udp, "lan.udp_discovery", "probe_magic");
+    let reply_magic = string(udp, "lan.udp_discovery", "reply_magic");
+    assert!(
+        probe_magic.len() == 4
+            && reply_magic.len() == 4
+            && int(udp, "lan.udp_discovery", "probe_bytes") == 15
+            && int(udp, "lan.udp_discovery", "reply_bytes") == 17,
+        "transport.toml lan.udp_discovery layout changed; update core_interface::lan"
+    );
+    let service = string(mdns, "lan.mdns", "service");
+    let txt_id = string(mdns, "lan.mdns", "txt_key_device_id");
+    let txt_version = string(mdns, "lan.mdns", "txt_key_version");
+
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("lan.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// TCP port the device listens on for LAN connections.\n\
+             pub const LAN_TCP_PORT: u16 = {tcp_port};\n\
+             /// LAN connections the device accepts at once.\n\
+             pub const LAN_MAX_CLIENTS: usize = {max_clients};\n\
+             /// Version of the discovery formats (mDNS `v`, the probe's version byte).\n\
+             pub const LAN_PROTOCOL_VERSION: u8 = {version};\n\
+             /// DNS-SD service type the device announces.\n\
+             pub const LAN_MDNS_SERVICE: &str = {service:?};\n\
+             /// mDNS TXT key of the device key ID.\n\
+             pub const LAN_MDNS_TXT_DEVICE_ID: &str = {txt_id:?};\n\
+             /// mDNS TXT key of the protocol version.\n\
+             pub const LAN_MDNS_TXT_VERSION: &str = {txt_version:?};\n\
+             /// UDP port of the discovery probe.\n\
+             pub const LAN_UDP_DISCOVERY_PORT: u16 = {udp_port};\n\
+             /// First bytes of a discovery probe.\n\
+             pub const LAN_PROBE_MAGIC: &[u8; 4] = b{probe_magic:?};\n\
+             /// First bytes of a discovery reply.\n\
+             pub const LAN_REPLY_MAGIC: &[u8; 4] = b{reply_magic:?};\n\
+             /// Discovery replies sent per second at most.\n\
+             pub const LAN_MAX_REPLIES_PER_SECOND: u32 = {max_replies};\n"
         ),
     )
 }

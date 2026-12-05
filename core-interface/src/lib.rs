@@ -18,6 +18,7 @@ mod dedupe;
 mod dispatch;
 mod identity;
 mod isotp;
+mod lan;
 mod lifecycle;
 mod mqtt_tls;
 mod noise;
@@ -135,10 +136,11 @@ pub use can_log::{
 // Command availability
 pub use availability::{
     COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS, ble_command_availability_at,
-    command_availability, command_availability_at, command_availability_state_update,
-    mqtt_command_availability_at, publish_command_availability, publish_command_availability_mqtt,
-    publish_command_availability_task, report_command_availability, report_command_availability_at,
-    resend_command_availability, reset_command_availability_for_tests,
+    client_command_availability_at, command_availability, command_availability_at,
+    command_availability_state_update, mqtt_command_availability_at, publish_command_availability,
+    publish_command_availability_mqtt, publish_command_availability_task,
+    report_command_availability, report_command_availability_at, resend_command_availability,
+    reset_command_availability_for_tests,
 };
 
 // Command requirements
@@ -166,12 +168,22 @@ pub use noise::initiator::{Initiator, InitiatorSession};
 pub use secure_channel::on_handshake_init_for_tests;
 pub use secure_channel::{
     ChannelLink, FRAME_HANDSHAKE_INIT, FRAME_HANDSHAKE_RESPONSE, FRAME_HEADER_BYTES,
-    FRAME_TRANSPORT, FRAME_UNKNOWN_SESSION, FrameOutcome, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
-    MAX_PLAINTEXT_BYTES, MAX_SESSION_MESSAGES, MAX_SESSION_MS, MAX_SESSIONS,
-    MAX_SESSIONS_PER_CLIENT, PROLOGUE_LABEL, REPLAY_WINDOW, SECURE_TX_CHANNEL, SESSION_BYTES,
-    SESSION_IDLE_TIMEOUT_MS, SessionHandle, TRANSPORT_HEADER_BYTES, close_link,
-    expire_secure_sessions, is_session_open, on_frame, process_secure_frame,
-    reset_secure_channel_for_tests, seal, secure_session_count,
+    FRAME_TRANSPORT, FRAME_UNKNOWN_SESSION, FrameOutcome, HANDSHAKE_TIMEOUT_MS, LinkKind,
+    MAX_FRAME_BYTES, MAX_HANDSHAKE_INITS_PER_SECOND, MAX_PLAINTEXT_BYTES, MAX_SESSION_MESSAGES,
+    MAX_SESSION_MS, MAX_SESSIONS, MAX_SESSIONS_PER_CLIENT, PROLOGUE_LABEL, REPLAY_WINDOW,
+    SECURE_TX_CHANNEL, SESSION_BYTES, SESSION_IDLE_TIMEOUT_MS, SessionHandle,
+    TRANSPORT_HEADER_BYTES, close_link, expire_secure_sessions, has_open_session, is_session_open,
+    newest_session, on_frame, process_secure_frame, reset_secure_channel_for_tests, seal,
+    secure_session_count,
+};
+
+// LAN direct (the secure channel over TCP on the local network, UDP discovery)
+pub use lan::{
+    LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE, LAN_MDNS_TXT_DEVICE_ID,
+    LAN_MDNS_TXT_VERSION, LAN_PROBE_BYTES, LAN_PROBE_MAGIC, LAN_PROTOCOL_VERSION, LAN_REPLY_BYTES,
+    LAN_REPLY_MAGIC, LAN_TCP_PORT, LAN_UDP_DISCOVERY_PORT, LanConnection, lan_accept, lan_address,
+    lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_txt, lan_next_frame,
+    lan_receive_frame, lan_should_close, lan_try_next_frame, reset_lan_for_tests, set_lan_address,
 };
 
 // Pairing registry

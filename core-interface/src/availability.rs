@@ -94,6 +94,19 @@ pub fn ble_command_availability_at(now_ms: u64) -> Option<proto::CommandAvailabi
     Some(availability)
 }
 
+/// What a secure channel session of `client_id` is told at `now_ms`: like BLE, with every
+/// command unavailable while that client isn't a phone validated for this car.
+pub fn client_command_availability_at(
+    client_id: &[u8],
+    now_ms: u64,
+) -> Option<proto::CommandAvailability> {
+    let mut availability = command_availability_at(now_ms)?;
+    if !crate::phone_trust::is_phone_validated(client_id) {
+        hold_back(&mut availability);
+    }
+    Some(availability)
+}
+
 /// The last state queued for the app and when, so unchanged states aren't sent more often
 /// than every [`COMMAND_AVAILABILITY_REPEAT_MS`].
 static LAST_PUBLISHED: Mutex<
@@ -283,6 +296,8 @@ pub async fn publish_command_availability_task() {
         let now_ms = Instant::now().as_millis();
         publish_command_availability(now_ms);
         publish_command_availability_mqtt(now_ms);
+        // LAN sessions compare with what they were last sent when they next send.
+        crate::lan::notify_availability();
         let _ =
             embassy_futures::select::select(CHANGED.wait(), Timer::after(Duration::from_secs(1)))
                 .await;

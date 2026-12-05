@@ -615,6 +615,12 @@ impl TargetBuilder for Builder {
             exit(1);
         });
         let wifi_enabled = uplink == Uplink::Wifi;
+        if config.network.lan.enabled {
+            println!(
+                "\u{26a0}\u{fe0f}  [network.lan].enabled is ignored on ESP builds for now: LAN direct \
+                 is on the PC board only (ESP support is firmware#121)."
+            );
+        }
         let wifi_ssid = if wifi_enabled {
             config.network.wifi.ssid.as_deref().unwrap_or_else(|| {
                 eprintln!("\u{274c} [network.wifi].ssid is required for the ESP board when [network.wifi].enabled=true");

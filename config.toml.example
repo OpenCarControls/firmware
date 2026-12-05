@@ -104,6 +104,15 @@ password = "YourPassword"
 enabled = false
 port = 23
 
+# LAN direct: the app connects to the device over TCP on the local network, with no
+# server, through the end-to-end encrypted secure channel (docs/lan.md). The device
+# answers the UDP discovery probe and, with `mdns`, announces itself over mDNS. PC board
+# only for now (ESP builds ignore it).
+[network.lan]
+enabled = false
+# port = 4734   # the contract's port ([lan] tcp_port in transport.toml) when unset
+mdns = true
+
 [network.mqtt]
 # mqtts:// is MQTT over TLS (port 8883 by default): the broker's certificate is checked
 # against ca_cert_file and its name. mqtt:// is plain TCP (port 1883): state and the
