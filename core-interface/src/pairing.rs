@@ -57,7 +57,7 @@ pub async fn add_paired_phone(device_id: &[u8]) -> bool {
     added
 }
 
-/// Removes the phone and its validation: a validation never outlives its bond.
+/// Removes the phone, its validation and its client key: neither outlives its bond.
 pub async fn remove_paired_phone(device_id: &[u8]) -> bool {
     let removed = PAIRED_PHONES.lock(|phones| {
         let mut phones = phones.borrow_mut();
@@ -73,7 +73,7 @@ pub async fn remove_paired_phone(device_id: &[u8]) -> bool {
     removed
 }
 
-/// Removes every phone and every validation.
+/// Removes every phone, every validation and every phone's client key.
 pub async fn clear_paired_phones() -> usize {
     let count = PAIRED_PHONES.lock(|phones| {
         let mut phones = phones.borrow_mut();
@@ -82,5 +82,6 @@ pub async fn clear_paired_phones() -> usize {
         count
     });
     crate::phone_trust::clear_phone_validations();
+    crate::client_keys::clear_phone_client_keys();
     count
 }

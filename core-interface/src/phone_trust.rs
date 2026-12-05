@@ -117,9 +117,11 @@ pub(crate) fn add_phone_validation(car: CarDigest, device_id: &[u8]) {
     store_validations();
 }
 
-/// Ends `device_id`'s validation. Called when its bond is removed, and by the board when
-/// the phone pairs again: new keys can belong to another phone claiming its address.
+/// Ends `device_id`'s validation and drops its client key (`client_keys.rs`). Called when
+/// its bond is removed, and by the board when the phone pairs again: new keys can belong
+/// to another phone claiming its address.
 pub fn forget_phone_validation(device_id: &[u8]) {
+    crate::client_keys::forget_client_key(device_id);
     let changed = VALIDATIONS.lock(|v| {
         let mut v = v.borrow_mut();
         let Some(validations) = v.as_mut() else {
@@ -155,10 +157,12 @@ pub(crate) fn on_car_approved(car: CarDigest) {
     }
 }
 
-/// Drops the validations of phones that are no longer bonded. The board calls it once
-/// at boot, after restoring the validations and the bonds, so a bond reset (or bonds
-/// lost from flash) also ends their validations.
+/// Drops the validations and the client keys of phones that are no longer bonded. The
+/// board calls it once at boot, after restoring the validations, the client keys and the
+/// bonds, so a bond reset (or bonds lost from flash) also ends their validations and
+/// drops their keys.
 pub async fn prune_phone_validations() {
+    crate::client_keys::prune_client_keys();
     let changed = VALIDATIONS.lock(|v| {
         let mut v = v.borrow_mut();
         let Some(validations) = v.as_mut() else {

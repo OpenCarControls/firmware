@@ -194,6 +194,12 @@ pub fn set_random_source(fill: fn(&mut [u8])) {
     STATE.lock(|s| s.borrow_mut().random = Some(fill));
 }
 
+/// The board's random source, also used for the device identity key (`identity.rs`) and
+/// the secure channel's ephemeral keys.
+pub(crate) fn random_source() -> Option<fn(&mut [u8])> {
+    STATE.lock(|s| s.borrow().random)
+}
+
 /// A receiver for the running challenge: `changed()` resolves when a session starts or
 /// ends. At most two (the vehicle, and a test).
 pub fn validation_challenge_receiver()

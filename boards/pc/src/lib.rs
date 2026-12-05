@@ -5,6 +5,7 @@ mod can_logger;
 mod network;
 mod phone_validations;
 mod restart;
+mod secure_keys;
 
 use core_interface::SYSTEM_COMMAND_CHANNEL;
 
@@ -14,6 +15,7 @@ pub use can_approval::{can_rw_approval_store_task, restore_can_rw_approval};
 pub use can_logger::can_logger_task;
 pub use network::mqtt_driver_task;
 pub use phone_validations::{phone_validations_store_task, restore_phone_validations};
+pub use secure_keys::{client_keys_store_task, restore_secure_keys};
 
 pub fn start(spawner: &embassy_executor::Spawner) {
     spawner.spawn(core_interface::process_ble_commands_task().unwrap());
@@ -25,6 +27,7 @@ pub fn start(spawner: &embassy_executor::Spawner) {
     spawner.spawn(core_interface::publish_can_bus_health_task().unwrap());
     spawner.spawn(can_rw_approval_store_task().unwrap());
     spawner.spawn(phone_validations_store_task().unwrap());
+    spawner.spawn(client_keys_store_task().unwrap());
     core_interface::set_random_source(fill_random);
     spawner.spawn(system_command_task().unwrap());
 }
@@ -53,7 +56,7 @@ pub async fn system_command_task() {
             path
         );
     }
-    // A validation never outlives its phone's bond.
+    // A validation, or a client key, never outlives its phone's bond.
     core_interface::prune_phone_validations().await;
 
     loop {
@@ -126,6 +129,7 @@ pub async fn system_command_task() {
             | Some(core_interface::proto::system_command::Action::StartPhoneValidation(_))
             | Some(core_interface::proto::system_command::Action::SubmitPhoneValidationCode(_))
             | Some(core_interface::proto::system_command::Action::CancelPhoneValidation(_))
+            | Some(core_interface::proto::system_command::Action::EnrollClientKey(_))
             | None => {}
         }
     }
