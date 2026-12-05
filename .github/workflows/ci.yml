@@ -190,7 +190,7 @@ jobs:
 
       - name: Install Rust toolchain (ESP Xtensa)
         if: matrix.board == 'esp'
-        uses: esp-rs/xtensa-toolchain@v1.7
+        uses: ./.github/actions/install-xtensa
         with:
           buildtargets: esp32s3
         env:

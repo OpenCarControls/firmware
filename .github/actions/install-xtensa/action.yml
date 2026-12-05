@@ -1,0 +1,60 @@
+# Installs the Xtensa Rust toolchain (`+esp`) with espup.
+#
+# Does what esp-rs/xtensa-toolchain does, but fails fast and retries when the espup
+# download goes wrong. That action fetches espup with a bare `curl -LO`, so when
+# GitHub answers with an error page it saves the page as the zip, and `unzip` then
+# fails with "End-of-central-directory signature not found".
+name: Install the Xtensa Rust toolchain
+description: Install espup and the `esp` toolchain for the given Xtensa targets
+inputs:
+  buildtargets:
+    description: Comma-separated ESP targets for `espup install --targets`
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install espup
+      shell: bash
+      run: |
+        set -euo pipefail
+        HOST_TARGET=$(rustc -vV | sed -n 's/^host: //p')
+        ZIP="espup-${HOST_TARGET}.zip"
+        URL="https://github.com/esp-rs/espup/releases/latest/download/${ZIP}"
+        for attempt in 1 2 3 4 5; do
+          if curl --fail --location --silent --show-error --retry 3 --retry-all-errors \
+              -o "$RUNNER_TEMP/$ZIP" "$URL" && unzip -tq "$RUNNER_TEMP/$ZIP"; then
+            break
+          fi
+          if [ "$attempt" = 5 ]; then
+            echo "::error::Could not download a valid ${ZIP}"
+            exit 1
+          fi
+          echo "espup download failed (attempt $attempt of 5), retrying in 30 seconds" >&2
+          sleep 30
+        done
+        unzip -oq "$RUNNER_TEMP/$ZIP" -d "$HOME/.cargo/bin"
+        chmod +x "$HOME/.cargo/bin/espup"
+
+    - name: Install the Xtensa toolchain
+      shell: bash
+      run: |
+        # No `-u`: the export file espup writes isn't ours to vouch for.
+        set -eo pipefail
+        # espup downloads the toolchain from GitHub too; retry it the same way.
+        for attempt in 1 2 3; do
+          if "$HOME/.cargo/bin/espup" install --targets "${{ inputs.buildtargets }}" \
+              --export-file "$HOME/exports"; then
+            break
+          fi
+          if [ "$attempt" = 3 ]; then
+            exit 1
+          fi
+          echo "espup install failed (attempt $attempt of 3), retrying in 30 seconds" >&2
+          sleep 30
+        done
+        source "$HOME/exports"
+        echo "$PATH" >> "$GITHUB_PATH"
+        echo "LIBCLANG_PATH=${LIBCLANG_PATH:-}" >> "$GITHUB_ENV"
+        echo "CLANG_PATH=${CLANG_PATH:-}" >> "$GITHUB_ENV"
+        # Like the upstream action: keep `stable` as the default toolchain.
+        rustup override unset || true
