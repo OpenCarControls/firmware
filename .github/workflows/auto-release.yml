@@ -218,8 +218,25 @@ jobs:
         with:
           targets: riscv32imc-unknown-none-elf,riscv32imac-unknown-none-elf
 
+      # One image per hardware profile: pins, LEDs and the CAN transceiver are specific
+      # to each device, so a build for one ESP32-C3 board won't work on another.
+      - name: List the hardware profiles to build
+        id: profiles
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_profiles.py "${{ matrix.platform }}" > profiles.tsv
+          cat profiles.tsv
+          if cut -f3 profiles.tsv | grep -q '^xtensa-'; then
+            echo 'needs_xtensa=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'needs_xtensa=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only Xtensa chips (ESP32, ESP32-S3) need the `esp` toolchain; skip the
+      # download when every profile is RISC-V.
       - name: Install Rust toolchain (Xtensa / ESP)
-        uses: esp-rs/xtensa-toolchain@v1.7
+        if: steps.profiles.outputs.needs_xtensa == 'true'
+        uses: ./.github/actions/install-xtensa
         with:
           buildtargets: esp32s3
         env:
@@ -246,15 +263,12 @@ jobs:
             exit 1
           }
 
-      # One image per hardware profile: pins, LEDs and the CAN transceiver are specific
-      # to each device, so a build for one ESP32-C3 board won't work on another.
       - name: Build an ESP image for each hardware profile
         run: |
           set -euo pipefail
           PLATFORM="${{ matrix.platform }}"
           VERSION="${{ matrix.version }}"
 
-          python3 .github/scripts/release_profiles.py "$PLATFORM" > profiles.tsv
           grep -q '^hardware_profile = ' config.toml.example || {
             echo "config.toml.example has no hardware_profile line to set"
             exit 1
