@@ -228,8 +228,8 @@ mod hardware {
     /// secure channel frames both ways until an error, at which point it returns
     /// `Err(())` so the caller reconnects. Nothing but frames is sent or accepted.
     ///
-    /// The session also ends when `link`'s stack loses its configuration, and with `Ok`
-    /// when `link.leave` is set: the driver then reconnects on the other uplink.
+    /// It can be stuck for long in a write to a dead connection, so it doesn't watch the
+    /// uplink itself: the driver does, with what `link` says, and drops it.
     async fn run_mqtt_session<N: embedded_io_async::Read + embedded_io_async::Write>(
         network: N,
         username: &'static str,
@@ -246,6 +246,7 @@ mod hardware {
             return Err(());
         };
 
+        link.sent();
         let mut buffer = AllocBuffer;
         let mut client = Client::<_, _, 1, 4, 4, 0>::new(&mut buffer);
 
@@ -320,150 +321,187 @@ mod hardware {
         let Some(relay) = core_interface::relay_connect() else {
             return Err(());
         };
+        // Also when the driver drops the session.
+        let _relay_end = RelayEnd(relay);
+        link.received();
         link.ready.set(true);
         log::info!("MQTT: relay ready");
 
-        let result = async {
-            let keepalive = Duration::from_secs(55);
-            let mut last_ping = Instant::now();
-            // Frames the client couldn't take yet (too many publications waiting for their
-            // PUBACK), oldest first: sent once the broker acknowledges one.
-            let mut pending: VecDeque<core_interface::RelayFrame> = VecDeque::new();
-            let mut rejection_logged = false;
+        let keepalive = Duration::from_secs(55);
+        let mut last_ping = Instant::now();
+        // Frames the client couldn't take yet (too many publications waiting for their
+        // PUBACK), oldest first: sent once the broker acknowledges one.
+        let mut pending: VecDeque<core_interface::RelayFrame> = VecDeque::new();
+        let mut rejection_logged = false;
+        loop {
+            // Publish what is ready before polling inbound: responses and system
+            // state first, then the vehicle state, as the relay decides.
             loop {
-                if !link.stack.is_config_up() {
-                    log::info!("MQTT: the uplink went down");
-                    return Err(());
-                }
-                if link.leave.get() {
-                    return Ok(());
-                }
-                // Publish what is ready before polling inbound: responses and system
-                // state first, then the vehicle state, as the relay decides.
-                loop {
-                    let Some(frame) = pending.pop_front().or_else(|| {
-                        core_interface::relay_try_next_frame(relay, Instant::now().as_millis())
-                    }) else {
+                let Some(frame) = pending.pop_front().or_else(|| {
+                    core_interface::relay_try_next_frame(relay, Instant::now().as_millis())
+                }) else {
+                    break;
+                };
+                let topic = TopicName::new_unchecked(MqttString::from_str_unchecked(&frame.topic));
+                let pub_opts = PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                link.sent();
+                match client
+                    .publish(&pub_opts, Bytes::Borrowed(frame.frame.as_slice()))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
+                        pending.push_front(frame);
                         break;
-                    };
-                    let topic =
-                        TopicName::new_unchecked(MqttString::from_str_unchecked(&frame.topic));
-                    let pub_opts =
-                        PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
-                    match client
-                        .publish(&pub_opts, Bytes::Borrowed(frame.frame.as_slice()))
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
-                            pending.push_front(frame);
-                            break;
-                        }
-                        Err(e) => {
-                            log::warn!("MQTT: publish failed: {:?}", e);
-                            return Err(());
-                        }
+                    }
+                    Err(e) => {
+                        log::warn!("MQTT: publish failed: {:?}", e);
+                        return Err(());
                     }
                 }
+            }
 
-                if last_ping.elapsed() >= keepalive {
-                    client.ping().await.map_err(|e| {
-                        log::warn!("MQTT: ping failed: {:?}", e);
-                    })?;
-                    last_ping = Instant::now();
-                }
+            if last_ping.elapsed() >= keepalive {
+                link.sent();
+                client.ping().await.map_err(|e| {
+                    log::warn!("MQTT: ping failed: {:?}", e);
+                })?;
+                last_ping = Instant::now();
+            }
 
-                // Only the wait for a packet to start may time out. poll_body isn't cancel-safe:
-                // it acknowledges a publication before returning it, so cancelling it there
-                // loses the message.
-                let poll_result = match embassy_time::with_timeout(
-                    Duration::from_millis(100),
-                    client.poll_header(),
-                )
-                .await
+            // Only the wait for a packet to start may time out. poll_body isn't cancel-safe:
+            // it acknowledges a publication before returning it, so cancelling it there
+            // loses the message.
+            let poll_result =
+                match embassy_time::with_timeout(Duration::from_millis(100), client.poll_header())
+                    .await
                 {
                     Err(timeout) => Err(timeout),
-                    Ok(Ok(header)) => Ok(client.poll_body(header).await),
+                    Ok(Ok(header)) => {
+                        // It may have to write an acknowledgement.
+                        link.received();
+                        link.sent();
+                        let event = client.poll_body(header).await;
+                        link.received();
+                        Ok(event)
+                    }
                     Ok(Err(e)) => Ok(Err(e)),
                 };
 
-                match poll_result {
-                    Err(_timeout) => continue,
-                    Ok(Err(e)) => {
-                        log::warn!("MQTT: poll error: {:?}", e);
-                        // abort() panics if the broker sent a clean DISCONNECT
-                        // (e.g. SessionTakenOver) because the network is still in
-                        // Ok state. Only call it for IO/protocol errors.
-                        if !matches!(e, MqttError::Disconnect { .. }) {
-                            client.abort().await;
-                        }
-                        return Err(());
+            match poll_result {
+                Err(_timeout) => continue,
+                Ok(Err(e)) => {
+                    log::warn!("MQTT: poll error: {:?}", e);
+                    // abort() panics if the broker sent a clean DISCONNECT
+                    // (e.g. SessionTakenOver) because the network is still in
+                    // Ok state. Only call it for IO/protocol errors.
+                    if !matches!(e, MqttError::Disconnect { .. }) {
+                        client.abort().await;
                     }
-                    Ok(Ok(Event::Publish(p))) => {
-                        // Never blocks on a downstream queue: the dispatcher answers
-                        // through the session's queue with try_send (see
-                        // docs/architecture.md).
-                        let topic = String::from(p.topic.as_ref().as_str());
-                        let payload = p.message.as_bytes().to_vec();
-                        drop(p);
-                        let reply =
-                            core_interface::relay_receive_frame(relay, &topic, &payload).await;
-                        if let Some(reply) = reply {
-                            let name = TopicName::new_unchecked(MqttString::from_str_unchecked(
-                                &reply.topic,
-                            ));
-                            let pub_opts =
-                                PublicationOptions::new(TopicReference::Name(name)).at_least_once();
-                            match client
-                                .publish(&pub_opts, Bytes::Borrowed(reply.frame.as_slice()))
-                                .await
-                            {
-                                Ok(_) => {}
-                                // Sent before anything newer, so a handshake response still
-                                // comes before its session's first frames.
-                                Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
-                                    if pending.len() < MAX_PENDING_FRAMES {
-                                        pending.push_back(reply);
-                                    } else {
-                                        log::warn!(
-                                            "MQTT: too many publications in flight, reply dropped"
-                                        );
-                                    }
+                    return Err(());
+                }
+                Ok(Ok(Event::Publish(p))) => {
+                    // Never blocks on a downstream queue: the dispatcher answers
+                    // through the session's queue with try_send (see
+                    // docs/architecture.md).
+                    let topic = String::from(p.topic.as_ref().as_str());
+                    let payload = p.message.as_bytes().to_vec();
+                    drop(p);
+                    let reply = core_interface::relay_receive_frame(relay, &topic, &payload).await;
+                    if let Some(reply) = reply {
+                        let name =
+                            TopicName::new_unchecked(MqttString::from_str_unchecked(&reply.topic));
+                        let pub_opts =
+                            PublicationOptions::new(TopicReference::Name(name)).at_least_once();
+                        link.sent();
+                        match client
+                            .publish(&pub_opts, Bytes::Borrowed(reply.frame.as_slice()))
+                            .await
+                        {
+                            Ok(_) => {}
+                            // Sent before anything newer, so a handshake response still
+                            // comes before its session's first frames.
+                            Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
+                                if pending.len() < MAX_PENDING_FRAMES {
+                                    pending.push_back(reply);
+                                } else {
+                                    log::warn!(
+                                        "MQTT: too many publications in flight, reply dropped"
+                                    );
                                 }
-                                Err(e) => {
-                                    log::warn!("MQTT: publish failed: {:?}", e);
-                                    return Err(());
-                                }
+                            }
+                            Err(e) => {
+                                log::warn!("MQTT: publish failed: {:?}", e);
+                                return Err(());
                             }
                         }
                     }
-                    Ok(Ok(Event::PublishRejected(rejected))) => {
-                        // Once per session: it would repeat for every frame.
-                        if !rejection_logged {
-                            rejection_logged = true;
-                            log::warn!(
-                                "MQTT: the broker rejected a publication ({:?}): check that its ACL lets the device write to its client topics",
-                                rejected.reason_code
-                            );
-                        }
-                    }
-                    Ok(Ok(_)) => {}
                 }
+                Ok(Ok(Event::PublishRejected(rejected))) => {
+                    // Once per session: it would repeat for every frame.
+                    if !rejection_logged {
+                        rejection_logged = true;
+                        log::warn!(
+                            "MQTT: the broker rejected a publication ({:?}): check that its ACL lets the device write to its client topics",
+                            rejected.reason_code
+                        );
+                    }
+                }
+                Ok(Ok(_)) => {}
             }
         }
-        .await;
-        core_interface::relay_disconnect(relay);
-        result
     }
 
-    /// The uplink a broker session runs on, and what the driver and the session tell each
-    /// other.
+    /// What a broker session tells the driver.
+    #[derive(Default)]
     struct SessionLink {
-        stack: &'static NetStack,
-        /// Set by the driver: end the session, the preferred uplink can take over.
-        leave: Cell<bool>,
-        /// Set by the session: the broker accepted the device and its subscription.
+        /// The broker accepted the device and its subscription.
         ready: Cell<bool>,
+        /// Since when something sent has had no sign of life from the broker.
+        waiting_since: Cell<Option<embassy_time::Instant>>,
+    }
+
+    impl SessionLink {
+        fn sent(&self) {
+            if self.waiting_since.get().is_none() {
+                self.waiting_since.set(Some(embassy_time::Instant::now()));
+            }
+        }
+
+        fn received(&self) {
+            self.waiting_since.set(None);
+        }
+    }
+
+    /// Ends the relay's broker session when dropped.
+    struct RelayEnd(core_interface::RelayConnection);
+
+    impl Drop for RelayEnd {
+        fn drop(&mut self) {
+            core_interface::relay_disconnect(self.0);
+        }
+    }
+
+    /// How long the broker may leave something unanswered before the connection is taken
+    /// for dead. TCP alone needs minutes, and a carrier or a router can forget a connection
+    /// without telling either end.
+    const BROKER_SILENCE: embassy_time::Duration = embassy_time::Duration::from_secs(30);
+
+    /// Returns why the session on `uplink` has to be dropped, once it has to be.
+    async fn watch_session(uplink: &'static NetStack, link: &SessionLink) -> &'static str {
+        loop {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(250)).await;
+            if !uplink.is_config_up() {
+                return "the uplink went down";
+            }
+            if link
+                .waiting_since
+                .get()
+                .is_some_and(|since| since.elapsed() >= BROKER_SILENCE)
+            {
+                return "the broker stopped answering";
+            }
+        }
     }
 
     /// How long the broker may take to answer over WiFi when there is LTE to use instead.
@@ -489,15 +527,9 @@ mod hardware {
         })
     }
 
-    /// While the relay runs on LTE: once WiFi has settled, checks that the broker answers
-    /// over it, and only then has the session leave LTE. Never returns.
-    async fn watch_wifi(
-        stack: &'static NetStack,
-        wifi: &mut WifiUplink,
-        host: &str,
-        port: u16,
-        leave: &Cell<bool>,
-    ) {
+    /// While the relay runs on LTE: returns once WiFi has settled and the broker answers
+    /// over it, for the driver to leave LTE.
+    async fn watch_wifi(stack: &'static NetStack, wifi: &mut WifiUplink, host: &str, port: u16) {
         use embassy_time::{Duration, Instant, Timer};
 
         loop {
@@ -519,9 +551,7 @@ mod hardware {
             socket.abort();
             let _ = embassy_time::with_timeout(Duration::from_secs(1), socket.flush()).await;
             if answered {
-                log::info!("MQTT: the broker answers over WiFi, moving the relay to it");
-                leave.set(true);
-                core::future::pending::<()>().await;
+                return;
             }
             let wait_ms = wifi.failed(Instant::now().as_millis());
             log::warn!(
@@ -579,7 +609,7 @@ mod hardware {
         password: &'static str,
         tls: Option<MqttTls>,
     ) {
-        use embassy_futures::select::{Either, select};
+        use embassy_futures::select::{Either3, select3};
         use embassy_time::{Duration, Instant, Timer};
 
         #[cfg(not(feature = "mqtt-tls"))]
@@ -611,11 +641,7 @@ mod hardware {
             if fallback.is_some() {
                 log::info!("MQTT: using {}", if on_fallback { "LTE" } else { "WiFi" });
             }
-            let link = SessionLink {
-                stack: uplink,
-                leave: Cell::new(false),
-                ready: Cell::new(false),
-            };
+            let link = SessionLink::default();
 
             let session = async {
                 let mut socket = TcpSocket::new(*uplink, &mut rx_buffer, &mut tx_buffer);
@@ -662,16 +688,24 @@ mod hardware {
                 };
                 result
             };
-            let watch = async {
+            let wifi_back = async {
                 if on_fallback {
-                    watch_wifi(stack, &mut wifi, broker_host, broker_port, &link.leave).await;
+                    watch_wifi(stack, &mut wifi, broker_host, broker_port).await;
+                } else {
+                    core::future::pending::<()>().await;
                 }
-                core::future::pending::<()>().await;
             };
-            let result: Result<(), ()> = match select(session, watch).await {
-                Either::First(result) => result,
-                // `watch` never ends.
-                Either::Second(()) => Ok(()),
+            // Dropping the session is safe at any point: its connection goes with it.
+            let retry_now = match select3(session, watch_session(uplink, &link), wifi_back).await {
+                Either3::First(Ok(()) | Err(())) => false,
+                Either3::Second(reason) => {
+                    log::warn!("MQTT: {}, reconnecting", reason);
+                    true
+                }
+                Either3::Third(()) => {
+                    log::info!("MQTT: the broker answers over WiFi, moving the relay to it");
+                    true
+                }
             };
 
             if fallback.is_some() && !on_fallback {
@@ -688,8 +722,7 @@ mod hardware {
                     }
                 }
             }
-            // Ok means the session left LTE for WiFi: reconnect at once.
-            if result.is_err() {
+            if !retry_now {
                 log::info!("MQTT: session ended, reconnecting in 5s");
                 Timer::after(Duration::from_secs(5)).await;
             }
