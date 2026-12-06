@@ -75,7 +75,7 @@ The `wireless` status LED is lit while the PPP link is up (`FLAG_LTE`).
 
 ## Limits
 
-*   **Security over a public network:** the broker is on the internet once the device uses LTE, so use `mqtts://` with `auth_mode = "mtls"` (see [MQTT over TLS](mqtt-tls.md)); with `mqtt://` the state and credentials travel unencrypted. Inbound MQTT commands stay refused until they are authenticated (see [Architecture](architecture.md#channels)).
+*   **Security over a public network:** the broker is on the internet once the device uses LTE. The relay's frames are end-to-end encrypted, so the broker and the carrier only see ciphertext; `mqtts://` also hides the broker password and who talks to the device (see [MQTT relay](mqtt-relay.md)).
 *   **IPv4 only:** the PDP context is `"IP"`.
 *   **Data rate:** PPP at 115200 baud gives about 11 KB/s, plenty for MQTT.
 
@@ -88,7 +88,7 @@ Most LTE modems have their own MQTT client, driven by AT commands (SIMCom `AT+CM
 *   **TLS stays on the ESP.** WiFi builds need TLS on the ESP anyway, so the modem's TLS would only save RAM on LTE builds. It would also keep the client's private key on the modem, readable by whoever can reach its UART, and tie the TLS versions and cipher suites to the modem's firmware.
 *   **No modem MQTT limits:** these clients speak MQTT 3.1.1 (the firmware uses v5), cap the payload size, and return binary payloads inside AT notifications.
 
-What the modem's client would give: the ESP could deep-sleep while the modem keeps the session alive, and the AT channel would stay free while connected. If the sleep experiments below show that remote wake-up only works reliably that way, the client can be added as another MQTT driver for that modem: it would read and write the same `MQTT_RX_CHANNEL` / `MQTT_TX_CHANNEL`, and the power-on, SIM and registration steps would stay as they are.
+What the modem's client would give: the ESP could deep-sleep while the modem keeps the session alive, and the AT channel would stay free while connected. If the sleep experiments below show that remote wake-up only works reliably that way, the client can be added as another MQTT driver for that modem: the relay's frames are opaque bytes, so it would hand them to the same `relay_receive_frame` / `relay_try_next_frame`, and the power-on, SIM and registration steps would stay as they are.
 
 ## Sleep and remote wake-up (not implemented)
 

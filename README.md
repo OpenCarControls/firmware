@@ -54,11 +54,11 @@ ssid     = "YourSSID"
 password = "YourPassword"
 
 [network.mqtt]
-broker_url = "mqtts://broker.example.com"  # mqtt:// is plain TCP: only on a network you trust
-auth_mode  = "mtls"                        # or "basic" (username/password)
+broker_url = "mqtt://192.168.0.100:1883"   # or mqtts:// for TLS
+auth_mode  = "basic"                        # "none", "basic" (username/password) or "mtls"
 ```
 
-A broker on the internet (any LTE setup) should use `mqtts://` with `auth_mode = "mtls"`: see [MQTT over TLS](docs/mqtt-tls.md) for the certificates and the broker's settings.
+Any MQTT broker works as a relay for remote access: the app and the device talk through it with the end-to-end encrypted secure channel, so the broker never sees the state or the commands, and TLS and broker credentials are optional hardening. See [MQTT relay](docs/mqtt-relay.md).
 
 To reach the broker over a cellular modem instead of WiFi, disable `[network.wifi]` and set the SIM's APN in `[network.lte]` (see [LTE](docs/lte.md)). Per-board settings live under `[hardware.esp]` / `[hardware.pc]`, including CAN buses (`[[hardware.<board>.can_buses]]`, where order determines `bus_id`) and BLE options. The `board` and `platform` values can be overridden with `--board` and `--platform`. To reverse engineer a car, `[network.can_logger] enabled = true` streams the CAN buses to SavvyCAN over WiFi (see [CAN bus](docs/can.md#savvycan-logging)). Hardware profiles in `hardware-profiles/` are ready-made pin/CAN setups for specific devices; anything set in `config.toml`, including `board`, wins over the profile.
 
@@ -96,7 +96,7 @@ The firmware is a Cargo workspace of independently compiled crates that cooperat
 ┌───────▼──────────────────▼──────────────┐
 │              core-interface             │
 │  static Channels · Embassy tasks        │
-│  platform_id gating · BLE/MQTT routing  │
+│  platform_id gating · routing · Noise   │
 └─────────────────────────────────────────┘
 ```
 
@@ -107,7 +107,7 @@ The firmware is a Cargo workspace of independently compiled crates that cooperat
 | `cars/*` | Vehicle logic: CAN decoding, command handling, state encoding |
 | `xtask` | Build orchestrator: reads `config.toml`, generates `.app_build/`, invokes cargo |
 
-Details: [Architecture](docs/architecture.md) · [BLE](docs/ble.md) · [CAN bus](docs/can.md) · [LAN direct](docs/lan.md) · [LTE](docs/lte.md) · [MQTT over TLS](docs/mqtt-tls.md) · [Vehicle commands](docs/commands.md)
+Details: [Architecture](docs/architecture.md) · [BLE](docs/ble.md) · [CAN bus](docs/can.md) · [LAN direct](docs/lan.md) · [LTE](docs/lte.md) · [MQTT relay](docs/mqtt-relay.md) · [Vehicle commands](docs/commands.md)
 
 ## 📂 Project Structure
 
