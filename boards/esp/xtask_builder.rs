@@ -796,8 +796,12 @@ impl TargetBuilder for Builder {
 
         let is_dual_core = esp_hw.mcu == "esp32" || esp_hw.mcu == "esp32s3";
         // A build that joins WiFi and LTE has both network stacks in static RAM, which
-        // takes ~48 KB from the shared stack/heap SRAM on the dual-core chips.
+        // takes ~48 KB from the shared stack/heap SRAM on the dual-core chips. On the
+        // ESP32-S3 part of the heap is in the bootloader's RAM (below), which leaves enough
+        // for the main stack: with TLS and LAN direct 12 KB was left, and it overflowed.
+        let both_on_s3 = esp_hw.mcu == "esp32s3" && uplink == Uplink::Both;
         let heap_size = match (is_dual_core, uplink == Uplink::Both) {
+            _ if both_on_s3 => "88 * 1024",
             (true, false) => "160 * 1024",
             (true, true) => "104 * 1024",
             (false, _) => "83 * 1024",
@@ -807,6 +811,8 @@ impl TargetBuilder for Builder {
         // stacks instead of taking more from the shared stack/heap SRAM.
         let reclaimed_heap = if mcu_to_target_arch(&esp_hw.mcu).starts_with("riscv") {
             "    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);\n"
+        } else if both_on_s3 {
+            "    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 72 * 1024);\n"
         } else {
             ""
         };
