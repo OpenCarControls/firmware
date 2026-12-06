@@ -13,21 +13,10 @@ use embassy_sync::signal::Signal;
 pub static BLE_TX_CHANNEL: Channel<CriticalSectionRawMutex, proto::DeviceToApp, 4> = Channel::new();
 /// Inbound commands arriving from the BLE driver task.
 pub static BLE_RX_CHANNEL: Channel<CriticalSectionRawMutex, proto::AppToDevice, 4> = Channel::new();
-/// Outbound command responses and system-state messages toward the MQTT driver task.
-/// Only filled while the MQTT session is up, and cleared when it ends (see
-/// `set_link_up`). Vehicle state goes through [`MQTT_STATE_TX`] instead.
-pub static MQTT_TX_CHANNEL: Channel<CriticalSectionRawMutex, proto::DeviceToApp, 4> =
-    Channel::new();
-/// Inbound commands arriving from the MQTT driver task.
-pub static MQTT_RX_CHANNEL: Channel<CriticalSectionRawMutex, proto::AppToDevice, 4> =
-    Channel::new();
 /// The newest vehicle state update for the BLE driver task, not yet sent. Each update
 /// overwrites the previous one, so state never queues up behind (or pushes out) a
 /// response. Drivers send `BLE_TX_CHANNEL` first.
 pub static BLE_STATE_TX: Signal<CriticalSectionRawMutex, proto::DeviceToApp> = Signal::new();
-/// The newest vehicle state update for the MQTT driver task, not yet sent (basic state
-/// only, already throttled). Like [`BLE_STATE_TX`].
-pub static MQTT_STATE_TX: Signal<CriticalSectionRawMutex, proto::DeviceToApp> = Signal::new();
 /// Decoded system commands (restart, etc.) for the board to act on.
 pub static SYSTEM_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, proto::SystemCommand, 1> =
     Channel::new();
@@ -35,7 +24,7 @@ pub static SYSTEM_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, proto::Syste
 /// before it restarts. The dispatcher has already queued the command's response, and this
 /// gives it time to reach the phone before the link goes down.
 pub const RESTART_RESPONSE_GRACE: embassy_time::Duration = embassy_time::Duration::from_secs(2);
-/// Basic vehicle commands routed to the vehicle task. Sent from BLE and MQTT.
+/// Basic vehicle commands routed to the vehicle task. Sent from BLE and the secure channel.
 pub static BASIC_CMD_CHANNEL: Channel<CriticalSectionRawMutex, InboundCommand, 4> = Channel::new();
 /// Advanced vehicle commands routed to the vehicle task. BLE only.
 pub static ADVANCED_CMD_CHANNEL: Channel<CriticalSectionRawMutex, InboundCommand, 4> =

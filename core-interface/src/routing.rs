@@ -1,4 +1,3 @@
-use alloc::vec;
 use core::cell::RefCell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -8,48 +7,14 @@ use portable_atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 use embassy_time::Instant;
 
-use crate::channels::{
-    BLE_STATE_TX, BLE_TX_CHANNEL, CMD_RESP_CHANNEL, MQTT_STATE_TX, MQTT_TX_CHANNEL,
-    VEHICLE_STATE_CHANNEL,
-};
+use crate::channels::{BLE_STATE_TX, BLE_TX_CHANNEL, CMD_RESP_CHANNEL, VEHICLE_STATE_CHANNEL};
 use crate::proto;
 use crate::types::{Transport, VehicleStatePayload};
-
-// ── MQTT Throttle ─────────────────────────────────────────────────────────────
-
-/// Seconds of silence from any MQTT client before entering idle rate.
-const MQTT_ACTIVITY_WINDOW_S: u32 = 35;
-/// Minimum gap between MQTT state sends while no client is active.
-pub(crate) const MQTT_IDLE_RATE_S: u32 = 30;
-
-/// Uptime seconds of the most recent inbound MQTT message (command or heartbeat).
-static LAST_MQTT_RX_SECS: AtomicU32 = AtomicU32::new(0);
-/// Uptime seconds of the most recent MQTT state message actually sent.
-static LAST_MQTT_STATE_SECS: AtomicU32 = AtomicU32::new(0);
-
-/// Called by `handle_mqtt_message` whenever any valid MQTT message arrives
-/// (command, heartbeat, or any other payload). Keeps the activity window alive
-/// so state updates continue to flow at full rate.
-pub fn record_mqtt_activity(secs: u32) {
-    LAST_MQTT_RX_SECS.store(secs, Ordering::Relaxed);
-}
-
-/// Whether an MQTT client has been active within the last [`MQTT_ACTIVITY_WINDOW_S`] seconds,
-/// i.e. whether MQTT messages go out at the full rate or the idle rate.
-pub(crate) fn is_mqtt_active(now_secs: u32) -> bool {
-    now_secs.saturating_sub(LAST_MQTT_RX_SECS.load(Ordering::Relaxed)) <= MQTT_ACTIVITY_WINDOW_S
-}
-
-/// Resets MQTT throttle state to boot defaults. For use in tests only.
-pub fn reset_mqtt_throttle_for_tests() {
-    LAST_MQTT_RX_SECS.store(0, Ordering::Relaxed);
-    LAST_MQTT_STATE_SECS.store(0, Ordering::Relaxed);
-}
 
 // ── Transport links ───────────────────────────────────────────────────────────
 
 /// Whether a transport can deliver messages right now: a phone is connected over
-/// BLE, or the MQTT session with the broker is up. Boards report it with
+/// BLE. Boards report it with
 /// [`set_link_up`]. A message for a transport whose link is down is dropped, and
 /// whatever is queued when a link goes down is cleared: it was meant for the peer
 /// that left, never the next one.
@@ -64,17 +29,11 @@ static BLE_LINK: Link = Link {
     up: AtomicBool::new(false),
     generation: AtomicU32::new(0),
 };
-static MQTT_LINK: Link = Link {
-    up: AtomicBool::new(false),
-    generation: AtomicU32::new(0),
-};
-
-/// The link of BLE or MQTT. A secure channel session has no link of its own: it is open
+/// The link of BLE. A secure channel session has no link of its own: it is open
 /// while the session is (see `secure_channel.rs`).
 fn link(transport: Transport) -> Option<&'static Link> {
     match transport {
         Transport::Ble => Some(&BLE_LINK),
-        Transport::Mqtt => Some(&MQTT_LINK),
         Transport::Secure(_) => None,
     }
 }
@@ -84,13 +43,12 @@ fn tx_channel(
 ) -> Option<&'static Channel<CriticalSectionRawMutex, proto::DeviceToApp, 4>> {
     match transport {
         Transport::Ble => Some(&BLE_TX_CHANNEL),
-        Transport::Mqtt => Some(&MQTT_TX_CHANNEL),
         Transport::Secure(_) => None,
     }
 }
 
 /// Called by the board's transport driver when its link comes up (a phone
-/// connected, the MQTT session is ready) and when it goes down. Going down clears
+/// connected) and when it goes down. Going down clears
 /// that transport's TX queue. Ignored for a secure channel session, which opens and ends
 /// with the channel.
 pub fn set_link_up(transport: Transport, up: bool) {
@@ -163,15 +121,15 @@ pub(crate) async fn send_to(transport: Transport, msg: proto::DeviceToApp) -> bo
     .await
 }
 
-/// Resets both links to their boot state (down). For use in tests only.
+/// Resets the BLE link to its boot state (down). For use in tests only.
 pub fn reset_links_for_tests() {
     set_link_up(Transport::Ble, false);
-    set_link_up(Transport::Mqtt, false);
 }
 
 // ── Response Router ───────────────────────────────────────────────────────────
 
-/// Routes a single command response to BLE or MQTT based on the transport tag.
+/// Routes a single command response to BLE or a secure channel session based on the
+/// transport tag.
 /// The response goes back on the transport the command came in on; if that link is
 /// down, or goes down while the response waits for room, it is dropped (the app
 /// re-reads the state). `timestamp_ms` is passed explicitly so callers (and tests)
@@ -190,7 +148,8 @@ pub async fn route_single_response(
 }
 
 /// Reads command responses from `CMD_RESP_CHANNEL` and routes each as a
-/// `DeviceToApp(command_response)` to BLE or MQTT based on the transport tag.
+/// `DeviceToApp(command_response)` to BLE or a secure channel session based on the
+/// transport tag.
 ///
 /// `timestamp_ms` reflects device uptime. SNTP wall-clock sync is future work.
 #[embassy_executor::task]
@@ -246,12 +205,14 @@ pub fn reset_latest_ble_state_for_tests() {
 
 /// Publishes a single vehicle state update.
 /// - BLE receives the full state (basic + advanced).
-/// - MQTT receives basic only (`advanced_state_bytes` is always empty).
+/// - The secure channel's sessions (LAN, relay) are told a new state is there, and send
+///   the basic state only, when each is due (`lan.rs`, `relay.rs`).
 ///
 /// `timestamp_ms` is passed explicitly so callers (and tests) control the clock.
 ///
 /// State updates don't go through the TX queues: each transport has a single-value
-/// slot (`BLE_STATE_TX`, `MQTT_STATE_TX`) that the newest update overwrites, since
+/// slot (`BLE_STATE_TX`, and the latest state the sessions read) that the newest update
+/// overwrites, since
 /// the latest reading always supersedes older ones. This never blocks, so
 /// `publish_state_task` can't stall `VEHICLE_STATE_CHANNEL` and every producer task
 /// behind it (`state_update_task`, command handlers), and a state update can never
@@ -260,47 +221,16 @@ pub async fn publish_single_state(payload: VehicleStatePayload, timestamp_ms: u6
     let pid = crate::PLATFORM_ID.load(Ordering::Relaxed);
 
     // BLE: full state (basic + advanced)
-    let basic = payload.basic.clone();
     let ble_msg = ble_state_update(timestamp_ms, pid, payload);
     LATEST_BLE_STATE.lock(|latest| *latest.borrow_mut() = Some(ble_msg.clone()));
     BLE_STATE_TX.signal(ble_msg);
-    // LAN: the same full state, sealed for each connection's session (`lan.rs`).
+    // The secure channel's sessions: the basic state, sealed for each one when it is due.
     crate::lan::notify_state();
-
-    // MQTT: basic only (advanced is BLE-exclusive), throttled when no client is active.
-    let now_secs = (timestamp_ms / 1000) as u32;
-    let last_rx = LAST_MQTT_RX_SECS.load(Ordering::Relaxed);
-    let mqtt_active = now_secs.saturating_sub(last_rx) <= MQTT_ACTIVITY_WINDOW_S;
-    let should_send_mqtt = if mqtt_active {
-        true
-    } else {
-        let last_state = LAST_MQTT_STATE_SECS.load(Ordering::Relaxed);
-        now_secs.saturating_sub(last_state) >= MQTT_IDLE_RATE_S
-    };
-
-    if should_send_mqtt {
-        let mqtt_msg = proto::DeviceToApp {
-            timestamp_ms,
-            platform_id: pid,
-            payload: Some(proto::device_to_app::Payload::StateUpdate(
-                proto::StateUpdate {
-                    system_state: None,
-                    vehicle_state: Some(proto::VehicleState {
-                        basic_state_bytes: basic,
-                        advanced_state_bytes: vec![],
-                    }),
-                },
-            )),
-        };
-        MQTT_STATE_TX.signal(mqtt_msg);
-        LAST_MQTT_STATE_SECS.store(now_secs, Ordering::Relaxed);
-    }
+    crate::relay::notify_state();
 }
 
-/// Reads `VehicleStatePayload` from `VEHICLE_STATE_CHANNEL` and publishes two
-/// outbound `DeviceToApp(state_update)` messages per update:
-/// - BLE: full `VehicleState` (basic + advanced bytes)
-/// - MQTT: basic only (`advanced_state_bytes` omitted — BLE-exclusive)
+/// Reads `VehicleStatePayload` from `VEHICLE_STATE_CHANNEL` and publishes
+/// each update with [`publish_single_state`].
 ///
 /// `timestamp_ms` reflects device uptime. SNTP wall-clock sync is future work.
 #[embassy_executor::task]

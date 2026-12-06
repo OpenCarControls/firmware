@@ -8,7 +8,7 @@
 //! so or the peer leaves ([`lan_close`]). All the crypto, and what each session is sent,
 //! is here:
 //! - command responses for a session, queued per connection (never waited on);
-//! - the basic vehicle state only, like MQTT (the newest one, overwritten while unsent): the
+//! - the basic vehicle state only, like the relay (the newest one, overwritten while unsent): the
 //!   LAN is the remote tier, being on the network is no proof of being at the car;
 //! - a system state with the session's client's command availability and the device's
 //!   LAN address, when the session starts, when either changes, and every
@@ -244,6 +244,7 @@ pub fn set_lan_address(address: Option<&str>) {
     if changed {
         crate::can_access::resend_can_access_state();
         for_each_open(|slot| slot.system_due = true);
+        crate::relay::notify_system();
     }
 }
 
@@ -265,7 +266,7 @@ fn system_state_for(client_id: &[u8], now_ms: u64) -> Option<proto::SystemState>
     (state.command_availability.is_some() || state.lan_address.is_some()).then_some(state)
 }
 
-/// `msg` without its advanced state: the LAN gets the basic state only, like MQTT.
+/// `msg` without its advanced state: the LAN gets the basic state only, like the relay.
 fn basic_only(mut msg: proto::DeviceToApp) -> proto::DeviceToApp {
     if let Some(proto::device_to_app::Payload::StateUpdate(update)) = &mut msg.payload
         && let Some(vehicle) = &mut update.vehicle_state

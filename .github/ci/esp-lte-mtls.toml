@@ -106,7 +106,6 @@ port = 23
 # Use mqtt:// for basic auth (plain TCP). Use mqtts:// for mTLS.
 broker_url = "mqtts://broker.example.com"
 # Names this device's MQTT topics, and the app learns it over BLE: give each device its own.
-client_id = "dev-car"
 
 # Specify the type of authentication to the broker.
 # - `basic` is for username/password combo (no certs needed)

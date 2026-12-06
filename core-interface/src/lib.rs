@@ -25,6 +25,7 @@ mod mqtt_tls;
 mod noise;
 mod pairing;
 mod phone_trust;
+mod relay;
 mod requirements;
 mod routing;
 mod secure_channel;
@@ -35,10 +36,6 @@ mod validation;
 
 pub mod ble;
 
-use core::cell::Cell;
-
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use portable_atomic::{AtomicU32, Ordering};
 
 // ── Platform ID ───────────────────────────────────────────────────────────────
@@ -58,23 +55,6 @@ pub fn platform_id() -> u32 {
     PLATFORM_ID.load(Ordering::Relaxed)
 }
 
-// ── MQTT client ID ────────────────────────────────────────────────────────────
-
-static MQTT_CLIENT_ID: Mutex<CriticalSectionRawMutex, Cell<Option<&'static str>>> =
-    Mutex::new(Cell::new(None));
-
-/// Called once at boot by the generated `main.rs` of a build with MQTT, with the
-/// `network.mqtt.client_id` its topics are built from. The app learns it over BLE
-/// to use the same topics.
-pub fn set_mqtt_client_id(client_id: &'static str) {
-    MQTT_CLIENT_ID.lock(|id| id.set(Some(client_id)));
-}
-
-/// The device's MQTT client ID, or `None` when it has no MQTT.
-pub(crate) fn mqtt_client_id() -> Option<&'static str> {
-    MQTT_CLIENT_ID.lock(Cell::get)
-}
-
 // ── Public re-exports ─────────────────────────────────────────────────────────
 
 // Types
@@ -84,9 +64,8 @@ pub use types::{CanFilter, CanFrame, InboundCommand, Transport, VehicleStatePayl
 // Channels
 pub use channels::{
     ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, BLE_RX_CHANNEL, BLE_STATE_TX, BLE_TX_CHANNEL,
-    CAN_RX_CHANNEL, CAN_TX_CHANNELS, CMD_RESP_CHANNEL, MAX_CAN_BUSES, MQTT_RX_CHANNEL,
-    MQTT_STATE_TX, MQTT_TX_CHANNEL, RESTART_RESPONSE_GRACE, SYSTEM_COMMAND_CHANNEL,
-    VEHICLE_STATE_CHANNEL, can_tx_channel, send_can_frame,
+    CAN_RX_CHANNEL, CAN_TX_CHANNELS, CMD_RESP_CHANNEL, MAX_CAN_BUSES, RESTART_RESPONSE_GRACE,
+    SYSTEM_COMMAND_CHANNEL, VEHICLE_STATE_CHANNEL, can_tx_channel, send_can_frame,
 };
 
 // CAN TX classes (platform frames, command frames)
@@ -138,10 +117,9 @@ pub use can_log::{
 pub use availability::{
     COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS, ble_command_availability_at,
     client_command_availability_at, command_availability, command_availability_at,
-    command_availability_state_update, mqtt_command_availability_at, publish_command_availability,
-    publish_command_availability_mqtt, publish_command_availability_task,
-    report_command_availability, report_command_availability_at, resend_command_availability,
-    reset_command_availability_for_tests,
+    command_availability_state_update, publish_command_availability,
+    publish_command_availability_task, report_command_availability, report_command_availability_at,
+    resend_command_availability, reset_command_availability_for_tests,
 };
 
 // Command requirements
@@ -174,8 +152,19 @@ pub use secure_channel::{
     MAX_SESSION_MS, MAX_SESSIONS, MAX_SESSIONS_PER_CLIENT, PROLOGUE_LABEL, REPLAY_WINDOW,
     SECURE_TX_CHANNEL, SESSION_BYTES, SESSION_IDLE_TIMEOUT_MS, SessionHandle,
     TRANSPORT_HEADER_BYTES, close_link, expire_secure_sessions, has_open_session, is_session_open,
-    newest_session, on_frame, process_secure_frame, reset_secure_channel_for_tests, seal,
-    secure_session_count,
+    newest_session, on_frame, on_frame_from, process_secure_frame, process_secure_frame_from,
+    reset_secure_channel_for_tests, seal, secure_session_count, session_by_id, session_client_id,
+    session_client_key_id, session_last_received_ms,
+};
+
+// MQTT relay (the secure channel over any MQTT broker)
+pub use relay::{
+    RELAY_ACTIVITY_WINDOW_MS, RELAY_CLIENT_TOPIC_TEMPLATE, RELAY_DEVICE_CLIENT_ID_TEMPLATE,
+    RELAY_DEVICE_TOPIC_FILTER, RELAY_DEVICE_TOPIC_TEMPLATE, RELAY_IDLE_STATE_INTERVAL_MS,
+    RELAY_MIN_STATE_INTERVAL_MS, RELAY_SYSTEM_STATE_REPEAT_MS, RelayConnection, RelayFrame,
+    relay_client_id, relay_client_key_id_from_topic, relay_connect, relay_disconnect,
+    relay_is_connected, relay_receive_frame, relay_session_count, relay_subscribe_filter,
+    relay_try_next_frame, relay_wait, reset_relay_for_tests,
 };
 
 // LAN direct (the secure channel over TCP on the local network, UDP discovery)
@@ -224,16 +213,15 @@ pub use dedupe::{
 
 // Dispatch tasks
 pub use dispatch::{
-    handle_ble_message, handle_mqtt_message, handle_secure_message, process_ble_commands_task,
-    process_mqtt_commands_task, reset_ble_controller_lease_for_tests,
-    set_ble_controller_lease_ttl_s,
+    handle_ble_message, handle_secure_message, process_ble_commands_task,
+    reset_ble_controller_lease_for_tests, set_ble_controller_lease_ttl_s,
 };
 
 // Routing tasks
 pub use routing::{
     ble_state_update, is_link_up, latest_ble_state, publish_single_state, publish_state_task,
-    record_mqtt_activity, reset_latest_ble_state_for_tests, reset_links_for_tests,
-    reset_mqtt_throttle_for_tests, route_responses_task, route_single_response, set_link_up,
+    reset_latest_ble_state_for_tests, reset_links_for_tests, route_responses_task,
+    route_single_response, set_link_up,
 };
 
 // Simulation
