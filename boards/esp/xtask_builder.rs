@@ -795,7 +795,13 @@ impl TargetBuilder for Builder {
         };
 
         let is_dual_core = esp_hw.mcu == "esp32" || esp_hw.mcu == "esp32s3";
-        let heap_size = if is_dual_core { "160 * 1024" } else { "83 * 1024" };
+        // A build that joins WiFi and LTE has both network stacks in static RAM, which
+        // takes ~48 KB from the shared stack/heap SRAM on the dual-core chips.
+        let heap_size = match (is_dual_core, uplink == Uplink::Both) {
+            (true, false) => "160 * 1024",
+            (true, true) => "104 * 1024",
+            (false, _) => "83 * 1024",
+        };
         // RAM used by the 2nd-stage bootloader is free once the app runs. On the RISC-V
         // chips it is a separate ~64 KB region, so use it as extra heap for the WiFi/BLE
         // stacks instead of taking more from the shared stack/heap SRAM.
