@@ -167,6 +167,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
         // Frames the client couldn't take yet (too many publications waiting for their
         // PUBACK), oldest first: sent once the broker acknowledges one.
         let mut pending: VecDeque<core_interface::RelayFrame> = VecDeque::new();
+        let mut rejection_logged = false;
         loop {
             // Publish what is ready before polling inbound: responses and system state
             // first, then the vehicle state, as the relay decides.
@@ -260,6 +261,16 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
                                 return Err(());
                             }
                         }
+                    }
+                }
+                Ok(Ok(Event::PublishRejected(rejected))) => {
+                    // Once per session: it would repeat for every frame.
+                    if !rejection_logged {
+                        rejection_logged = true;
+                        log::warn!(
+                            "MQTT: the broker rejected a publication ({:?}): check that its ACL lets the device write to its client topics",
+                            rejected.reason_code
+                        );
                     }
                 }
                 Ok(Ok(_)) => {}
