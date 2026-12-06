@@ -3,19 +3,19 @@
 
 use core_interface::{
     BLE_TX_CHANNEL, ChannelLink, CommandKind, FrameOutcome, Initiator, InitiatorSession,
-    LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_PROBE_BYTES, LAN_REPLY_BYTES, LanConnection,
-    MAX_HANDSHAKE_INITS_PER_SECOND, Transport, VehicleStatePayload, add_paired_phone,
-    approve_can_read_write, can_access_state_update, clear_paired_phones, confirm_car_fingerprint,
-    confirm_car_identity, device_identity, handle_ble_message, init, lan_accept, lan_close,
-    lan_discovery_reply, lan_frame_length_ok, lan_mdns_instance_name, lan_mdns_txt,
-    lan_receive_frame, lan_should_close, lan_try_next_frame, newest_session, on_frame, proto,
-    publish_single_state, report_command_availability_at, reset_can_access_for_tests,
-    reset_client_keys_for_tests, reset_command_availability_for_tests,
-    reset_device_identity_for_tests, reset_lan_for_tests, reset_latest_ble_state_for_tests,
-    reset_phone_trust_for_tests, reset_phone_validation_for_tests, reset_secure_channel_for_tests,
-    restore_device_identity, revoke_car_identity, route_single_response,
-    set_can_dev_write_unlocked, set_can_read_only, set_lan_address, set_random_source,
-    validate_phone_for_tests,
+    LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE, LAN_PROBE_BYTES,
+    LAN_REPLY_BYTES, LanConnection, MAX_HANDSHAKE_INITS_PER_SECOND, Transport, VehicleStatePayload,
+    add_paired_phone, approve_can_read_write, can_access_state_update, clear_paired_phones,
+    confirm_car_fingerprint, confirm_car_identity, device_identity, handle_ble_message, init,
+    lan_accept, lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_announcement,
+    lan_mdns_instance_name, lan_mdns_response, lan_mdns_txt, lan_receive_frame, lan_should_close,
+    lan_try_next_frame, newest_session, on_frame, proto, publish_single_state,
+    report_command_availability_at, reset_can_access_for_tests, reset_client_keys_for_tests,
+    reset_command_availability_for_tests, reset_device_identity_for_tests, reset_lan_for_tests,
+    reset_latest_ble_state_for_tests, reset_phone_trust_for_tests,
+    reset_phone_validation_for_tests, reset_secure_channel_for_tests, restore_device_identity,
+    revoke_car_identity, route_single_response, set_can_dev_write_unlocked, set_can_read_only,
+    set_lan_address, set_random_source, validate_phone_for_tests,
 };
 use embassy_time::Instant;
 use prost::Message as _;
@@ -486,6 +486,151 @@ fn mdns_announces_only_the_key_id_and_the_version() {
     let txt = lan_mdns_txt().unwrap();
     assert_eq!(txt[0], ("id", device_identity().unwrap().key_id));
     assert_eq!(txt[1], ("v", "1".to_string()));
+}
+
+fn dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in name.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+fn mdns_query(id: u16, flags: u16, name: &str, qtype: u16) -> Vec<u8> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&flags.to_be_bytes());
+    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    q.extend_from_slice(&dns_name(name));
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q
+}
+
+/// The records of an mDNS answer without name compression (what the device sends): name,
+/// type, class, TTL and data, after `skip` bytes of echoed questions.
+fn mdns_records(msg: &[u8], skip: usize) -> Vec<(String, u16, u16, u32, Vec<u8>)> {
+    fn name(msg: &[u8], mut at: usize) -> (String, usize) {
+        let mut labels = Vec::new();
+        while msg[at] != 0 {
+            let len = msg[at] as usize;
+            labels.push(String::from_utf8(msg[at + 1..at + 1 + len].to_vec()).unwrap());
+            at += 1 + len;
+        }
+        (labels.join("."), at + 1)
+    }
+    let count = u16::from_be_bytes([msg[6], msg[7]]);
+    let mut at = 12 + skip;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let (n, after) = name(msg, at);
+        let field = |i: usize| u16::from_be_bytes([msg[after + i], msg[after + i + 1]]);
+        let ttl = u32::from_be_bytes(msg[after + 4..after + 8].try_into().unwrap());
+        let len = field(8) as usize;
+        let data = msg[after + 10..after + 10 + len].to_vec();
+        out.push((n, field(0), field(2), ttl, data));
+        at = after + 10 + len;
+    }
+    assert_eq!(at, msg.len());
+    out
+}
+
+#[test]
+fn mdns_answers_a_legacy_unicast_query_for_the_service() {
+    boot();
+    let service = format!("{LAN_MDNS_SERVICE}.local");
+    let query = mdns_query(0x1234, 0, &service, 12);
+    let reply = lan_mdns_response(&query, true, "OpenCar", [192, 168, 1, 20], 4734).unwrap();
+    // Its ID, a response, the question echoed, four answers.
+    assert_eq!(reply[..12], [0x12, 0x34, 0x84, 0, 0, 1, 0, 4, 0, 0, 0, 0]);
+    let question = &query[12..];
+    assert_eq!(&reply[12..12 + question.len()], question);
+
+    let key_id = device_identity().unwrap().key_id;
+    let instance = format!("OpenCar-{}.{service}", &key_id[..4]);
+    let host = format!("opencar-{key_id}.local");
+    let records = mdns_records(&reply, question.len());
+    let types: Vec<u16> = records.iter().map(|r| r.1).collect();
+    assert_eq!(types, [12, 33, 16, 1]);
+    assert!(
+        records.iter().all(|r| r.2 == 1 && r.3 == 10),
+        "IN, short TTL, no flush"
+    );
+    assert_eq!(records[0].0, service);
+    assert_eq!(records[0].4, dns_name(&instance));
+    assert_eq!(records[1].0, instance);
+    let mut srv = vec![0, 0, 0, 0, 0x12, 0x7e];
+    srv.extend_from_slice(&dns_name(&host));
+    assert_eq!(records[1].4, srv);
+    let mut txt = vec![(3 + key_id.len()) as u8];
+    txt.extend_from_slice(format!("id={key_id}").as_bytes());
+    txt.extend_from_slice(b"\x03v=1");
+    assert_eq!(records[2].4, txt);
+    assert_eq!(records[3].0, host);
+    assert_eq!(records[3].4, [192, 168, 1, 20]);
+}
+
+#[test]
+fn mdns_answers_multicast_queries_to_the_group() {
+    boot();
+    let service = format!("{LAN_MDNS_SERVICE}.local");
+    let reply = lan_mdns_response(
+        &mdns_query(7, 0, &service, 255),
+        false,
+        "OpenCar",
+        [10, 0, 0, 2],
+        4734,
+    )
+    .unwrap();
+    // No ID or question, cache flush on the unique records.
+    assert_eq!(reply[..8], [0, 0, 0x84, 0, 0, 0, 0, 4]);
+    let classes: Vec<u16> = mdns_records(&reply, 0).iter().map(|r| r.2).collect();
+    assert_eq!(classes, [1, 0x8001, 0x8001, 0x8001]);
+
+    let key_id = device_identity().unwrap().key_id;
+    let host = format!("OPENCAR-{key_id}.LOCAL");
+    assert!(
+        lan_mdns_response(
+            &mdns_query(7, 0, &host, 1),
+            false,
+            "OpenCar",
+            [10, 0, 0, 2],
+            4734
+        )
+        .is_some()
+    );
+    let announcement = lan_mdns_announcement("OpenCar", [10, 0, 0, 2], 4734).unwrap();
+    assert_eq!(announcement, reply);
+}
+
+#[test]
+fn mdns_stays_silent_for_anything_else() {
+    boot();
+    let service = format!("{LAN_MDNS_SERVICE}.local");
+    let ip = [10, 0, 0, 2];
+    let ask = |query: &[u8]| lan_mdns_response(query, true, "OpenCar", ip, 4734);
+    assert!(ask(&mdns_query(1, 0, "_http._tcp.local", 12)).is_none());
+    assert!(
+        ask(&mdns_query(1, 0, &service, 1)).is_none(),
+        "an A question for the service"
+    );
+    assert!(
+        ask(&mdns_query(1, 0x8400, &service, 12)).is_none(),
+        "a response"
+    );
+    let query = mdns_query(1, 0, &service, 12);
+    assert!(ask(&query[..query.len() - 3]).is_none(), "truncated");
+    assert!(ask(&[0; 5]).is_none());
+    // A compression pointer to itself.
+    let mut looping = query[..12].to_vec();
+    looping.extend_from_slice(&[0xC0, 12, 0, 12, 0, 1]);
+    assert!(ask(&looping).is_none());
+    // No identity, nothing to announce.
+    reset_device_identity_for_tests();
+    assert!(ask(&query).is_none());
+    assert!(lan_mdns_announcement("OpenCar", ip, 4734).is_none());
 }
 
 #[test]

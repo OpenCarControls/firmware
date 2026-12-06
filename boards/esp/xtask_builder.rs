@@ -189,6 +189,11 @@ fn select_uplink(
     Ok(uplink)
 }
 
+/// Whether LAN direct is built in: asked for, on a WiFi uplink.
+fn lan_on_uplink(lan_enabled: bool, wifi_uplink: bool) -> bool {
+    lan_enabled && wifi_uplink
+}
+
 /// Checks `[network.lte]` with the rules the firmware applies to what it sends the modem.
 fn check_lte_settings(lte: &crate::LteConfig) -> Result<(), String> {
     let apn = lte
@@ -537,11 +542,19 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str("[dependencies]\n");
         cargo_toml.push_str("core-interface = { path = \"../core-interface\" }\n");
         let mqtt_security = crate::checked_mqtt_security(config);
-        let board_features = if matches!(mqtt_security, crate::MqttSecurity::Tls { .. }) {
-            "\"hardware\", \"mqtt-tls\""
-        } else {
-            "\"hardware\""
-        };
+        // LAN direct needs the WiFi stack: `select_uplink` below rejects WiFi with LTE.
+        let lan_enabled = lan_on_uplink(
+            config.network.lan.enabled,
+            config.network.wifi.enabled && !config.network.lte.enabled,
+        );
+        let mut board_features = vec!["\"hardware\""];
+        if matches!(mqtt_security, crate::MqttSecurity::Tls { .. }) {
+            board_features.push("\"mqtt-tls\"");
+        }
+        if lan_enabled {
+            board_features.push("\"lan\"");
+        }
+        let board_features = board_features.join(", ");
         cargo_toml.push_str(&format!(
             "board-esp = {{ path = \"../boards/esp\", features = [{board_features}] }}\n"
         ));
@@ -615,10 +628,11 @@ impl TargetBuilder for Builder {
             exit(1);
         });
         let wifi_enabled = uplink == Uplink::Wifi;
-        if config.network.lan.enabled {
+        if config.network.lan.enabled && !lan_enabled {
             println!(
-                "\u{26a0}\u{fe0f}  [network.lan].enabled is ignored on ESP builds for now: LAN direct \
-                 is on the PC board only (ESP support is firmware#121)."
+                "\u{26a0}\u{fe0f}  [network.lan].enabled is ignored: LAN direct needs \
+                 [network.wifi].enabled = true (a build has one uplink, and a carrier network \
+                 doesn't let the phone reach the device)."
             );
         }
         let wifi_ssid = if wifi_enabled {
@@ -775,6 +789,17 @@ impl TargetBuilder for Builder {
             String::new()
         };
 
+        let lan = &config.network.lan;
+        let lan_spawn = if lan_enabled {
+            format!(
+                "    board_esp::start_lan(&spawner, net_stack, {port}, BLE_DEVICE_NAME_BASE, {mdns});\n",
+                port = lan.port_expr(),
+                mdns = lan.mdns,
+            )
+        } else {
+            String::new()
+        };
+
         let is_dual_core = esp_hw.mcu == "esp32" || esp_hw.mcu == "esp32s3";
         let heap_size = if is_dual_core { "160 * 1024" } else { "83 * 1024" };
         // RAM used by the 2nd-stage bootloader is free once the app runs. On the RISC-V
@@ -877,6 +902,7 @@ impl TargetBuilder for Builder {
             .replace("{BLE_DRIVER_SPAWN}", &ble_driver_spawn)
             .replace("{MQTT_DRIVER_SPAWN}", &mqtt_driver_spawn)
             .replace("{CAN_LOGGER_SPAWN}", &can_logger_spawn)
+            .replace("{LAN_SPAWN}", &lan_spawn)
             .replace("{IDLE_LOOP}", &idle_loop)
             .replace("{BUILD_KIND_INIT}", &crate::build_kind_init(config));
 
@@ -1119,6 +1145,13 @@ mod lte_tests {
         assert_eq!(select_uplink(false, true, true, false), Ok(Uplink::Lte));
         assert_eq!(select_uplink(false, false, true, false), Ok(Uplink::None));
         assert!(select_uplink(true, true, true, false).is_err());
+    }
+
+    #[test]
+    fn lan_needs_wifi() {
+        assert!(lan_on_uplink(true, true));
+        assert!(!lan_on_uplink(true, false));
+        assert!(!lan_on_uplink(false, true));
     }
 
     #[test]

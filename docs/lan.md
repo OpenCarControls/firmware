@@ -11,7 +11,7 @@ enabled = true
 mdns = true
 ```
 
-Off by default. It is on the PC board only for now; ESP WiFi builds ignore it until firmware#121. An LTE build will never have it (one uplink per build).
+Off by default. It works on the PC board and on ESP WiFi builds. An LTE build never has it (one uplink per build, and a carrier network doesn't let the phone reach the device): xtask says so and leaves it out.
 
 ## How it fits together
 
@@ -23,13 +23,22 @@ Off by default. It is on the PC board only for now; ESP WiFi builds ignore it un
 *   **Permissions:** the LAN is the remote tier, like MQTT and the relay: being on the same network is no proof of being at the car. A validated phone may send basic vehicle commands; advanced commands are refused with `REJECTED_UNAVAILABLE` and always reported unavailable to the session; system commands stay BLE-only. A phone that isn't validated is told every command is unavailable.
 *   **Address.** The board reports its `ip:port` with `set_lan_address` (and `None` when it has none). It goes out as `SystemState.lan_address` with the CAN access state over BLE, and to every LAN session, whenever it changes.
 *   **UDP discovery.** The board hands each datagram on `LAN_UDP_DISCOVERY_PORT` to `lan_discovery_reply`, which checks the probe (length, magic, version, a key ID that is this device's or all zero), limits replies to `LAN_MAX_REPLIES_PER_SECOND`, and builds the reply to send back to the sender.
-*   **mDNS.** `lan_mdns_txt()` gives the TXT records (`id`, the device key ID, and `v`); the board announces `LAN_MDNS_SERVICE` under `lan_mdns_instance_name` (the BLE name and the key ID's first four characters, so two devices with the same name stay apart), and again when its address changes. Nothing else is announced.
+*   **mDNS.** `lan_mdns_txt()` gives the TXT records (`id`, the device key ID, and `v`); the board announces `LAN_MDNS_SERVICE` under `lan_mdns_instance_name` (the BLE name and the key ID's first four characters, so two devices with the same name stay apart, and the same on every board), and again when its address changes. Nothing else is announced. Boards without an mDNS library use the responder in `lan_mdns.rs`: `lan_mdns_response` answers questions for the service's PTR, the instance's SRV and TXT, and the host's A record (`opencar-<key ID>.local`) with all four records, and `lan_mdns_announcement` builds the unsolicited announcement. A query from a port other than 5353 is a one-shot "legacy unicast" query (what the app sends): the answer goes back to its sender with its ID and questions, TTLs of 10 s and no cache-flush bit; other answers go to the group.
 
 Nothing is served before the device has an identity: the handshake needs it, and the probe and mDNS name it.
 
 ## PC board
 
 `board_pc::lan_task(port, name, mdns)` polls a non-blocking `TcpListener`, its connections and a UDP socket from one Embassy task, sleeping 5 ms when nothing moved, so a slow client never blocks the executor thread. It checks its IPv4 address every 30 s (the address the host would use to reach other machines; loopback isn't reported). mDNS uses the `mdns-sd` crate; if it can't start, the UDP probe and a manual address still work.
+
+## ESP board
+
+With `[network.lan] enabled = true` on a WiFi build, xtask enables board-esp's `lan` feature and spawns `board_esp::start_lan` on the WiFi stack (`boards/esp/src/lan.rs`):
+
+*   **Connections:** one task per connection plus a spare (`LAN_MAX_CLIENTS + 1`), each with its own `TcpSocket` on the port. The spare accepts the connection after the last free slot, so `lan_accept` can give it the slot of a connection without a session, or refuse it. A connection runs its reader, its writer and a once-a-second `lan_should_close` check side by side; whichever ends first closes it. TCP keepalives every 20 s and a 60 s timeout drop a peer that vanished.
+*   **UDP discovery** on `LAN_UDP_DISCOVERY_PORT`, and **mDNS** on port 5353 in the group, with the responder above. The same task checks the address every 5 s (DHCP renewals, WiFi reconnections), reports it with `set_lan_address`, and on a new address joins the group again and announces twice, a second apart.
+*   **Sockets:** the stack gets `LAN_MAX_CLIENTS + 3` more (the connections, discovery, mDNS) next to MQTT, the CAN logger and DNS.
+*   **Cost:** each connection task holds 3 KB of TCP buffers and room for one frame; the logs say the free heap when a connection opens and closes, and how long each handshake took (`LAN: handshake answered in … ms`). That is how to measure it on a board: the flash cost is the difference between the image sizes of the same config with `[network.lan] enabled` on and off, the RAM cost shows in the free heap before the first connection and with one and two clients, and the handshake time in its log line.
 
 ## Trying it
 

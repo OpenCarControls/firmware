@@ -1,7 +1,7 @@
 //! Board support crate for the ESP32 family.
 //!
 //! Wires the `core-interface` task set to ESP32-specific hardware drivers: BLE
-//! (trouble-host), WiFi or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT, and CAN buses (TWAI and/or
+//! (trouble-host), WiFi or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT and, on WiFi, LAN direct, and CAN buses (TWAI and/or
 //! MCP2515). The public API is kept minimal: [`start`] spawns the core protocol
 //! tasks, and hardware-init functions are re-exported for use by the generated
 //! `main.rs` entry point produced by `xtask`.
@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod ble;
 mod can;
+mod lan;
 // Only the `hardware` code drives the modem; host builds compile its pure parts for tests.
 #[cfg_attr(not(feature = "hardware"), allow(dead_code, unused_imports))]
 mod modem;
@@ -35,6 +36,9 @@ mod hardware {
     };
 
     pub use network::{NetStack, can_logger_task, init_wifi, mqtt_driver_task};
+
+    #[cfg(feature = "lan")]
+    pub use super::lan::start_lan;
 
     pub use modem::{ControlPin, LteSettings, ModemKind, ModemPins, init_lte, new_modem_uart};
 
