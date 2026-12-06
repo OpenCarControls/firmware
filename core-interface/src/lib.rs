@@ -19,6 +19,7 @@ mod dispatch;
 mod identity;
 mod isotp;
 mod lan;
+mod lan_mdns;
 mod lifecycle;
 mod mqtt_tls;
 mod noise;
@@ -185,6 +186,7 @@ pub use lan::{
     lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_txt, lan_next_frame,
     lan_receive_frame, lan_should_close, lan_try_next_frame, reset_lan_for_tests, set_lan_address,
 };
+pub use lan_mdns::{LAN_MDNS_GROUP, LAN_MDNS_PORT, lan_mdns_announcement, lan_mdns_response};
 
 // Pairing registry
 pub use pairing::{

@@ -2,7 +2,8 @@
 //!
 //! `init_wifi` brings up the ESP radio WiFi peripheral and creates the `embassy-net` stack,
 //! spawning an internal connection-management task that reconnects automatically. The
-//! LTE uplink (`modem::init_lte`) creates the same kind of stack over PPP instead.
+//! LTE uplink (`modem::init_lte`) creates the same kind of stack over PPP instead. LAN
+//! direct (`lan.rs`) runs on the WiFi stack.
 //!
 //! `mqtt_driver_task` connects to the MQTT broker over TCP on whichever stack it is
 //! given (with TLS through MbedTLS for `mqtts://`, see `docs/mqtt-tls.md`), subscribes
@@ -37,8 +38,11 @@ mod hardware {
     };
 
     // 1 socket for the MQTT TCP connection + 1 for the SavvyCAN CAN logger + 1 for DNS
-    // + 2 for smoltcp internals (DHCP, ARP).
+    // + 2 for smoltcp internals (DHCP, ARP), and LAN direct's when it is built in.
+    #[cfg(not(feature = "lan"))]
     pub(crate) const NET_RESOURCES_SOCKETS: usize = 5;
+    #[cfg(feature = "lan")]
+    pub(crate) const NET_RESOURCES_SOCKETS: usize = 5 + crate::lan::LAN_SOCKETS;
 
     /// A network stack, over WiFi (`init_wifi`) or LTE (`init_lte`).
     pub type NetStack = Stack<'static>;

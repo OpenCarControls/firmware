@@ -42,11 +42,21 @@ mqtt-tls = [
     "dep:esp-alloc",
 ]
 
-# Chip features — `hardware` (with `mqtt-tls`) plus the chip on every ESP dependency, for rust-analyzer.
+# LAN direct (docs/lan.md): TCP connections, UDP discovery and mDNS on the WiFi stack.
+# xtask enables it for WiFi builds with [network.lan].enabled.
+lan = [
+    "hardware",
+    "embassy-net/udp",
+    "embassy-net/multicast",
+    "dep:esp-alloc",
+]
+
+# Chip features — `hardware` (with `mqtt-tls` and `lan`) plus the chip on every ESP dependency, for rust-analyzer.
 # Selected automatically by `cargo xtask ide` from the MCU in config.toml.
 esp32 = [
     "hardware",
     "mqtt-tls",
+    "lan",
     "esp-hal/esp32",
     "esp-println/esp32", "esp-println/auto",
     "esp-radio/esp32",
@@ -56,6 +66,7 @@ esp32 = [
 esp32s3 = [
     "hardware",
     "mqtt-tls",
+    "lan",
     "esp-hal/esp32s3",
     "esp-println/esp32s3", "esp-println/auto",
     "esp-radio/esp32s3",
@@ -65,6 +76,7 @@ esp32s3 = [
 esp32c3 = [
     "hardware",
     "mqtt-tls",
+    "lan",
     "esp-hal/esp32c3",
     "esp-println/esp32c3", "esp-println/jtag-serial",
     "esp-radio/esp32c3",
@@ -74,6 +86,7 @@ esp32c3 = [
 esp32c6 = [
     "hardware",
     "mqtt-tls",
+    "lan",
     "esp-hal/esp32c6",
     "esp-println/esp32c6", "esp-println/auto",
     "esp-radio/esp32c6",
@@ -118,7 +131,8 @@ rand_core_010 = { package = "rand_core", version = "0.10", default-features = fa
 # TLS for MQTT (mqtts://). 0.2 is the last release on esp-hal 1.1; software crypto,
 # from the prebuilt libraries (no chip feature, so no C toolchain needed).
 mbedtls-rs = { version = "=0.2.0", default-features = false, features = ["tls", "log"], optional = true }
-# Only for logging the free heap after the TLS handshake. Same version xtask injects.
+# Only for logging the free heap (after the TLS handshake, on LAN connections). Same
+# version xtask injects.
 esp-alloc = { version = "0.10.0", optional = true }
 
 # Versions for crates injected into generated .app_build / .app_test_build by xtask.

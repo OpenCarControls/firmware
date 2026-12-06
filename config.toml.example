@@ -107,7 +107,7 @@ port = 23
 # LAN direct: the app connects to the device over TCP on the local network, with no
 # server, through the end-to-end encrypted secure channel (docs/lan.md). The device
 # answers the UDP discovery probe and, with `mdns`, announces itself over mDNS. PC board
-# only for now (ESP builds ignore it).
+# and ESP WiFi builds (not LTE).
 [network.lan]
 enabled = false
 # port = 4734   # the contract's port ([lan] tcp_port in transport.toml) when unset

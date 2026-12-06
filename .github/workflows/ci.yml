@@ -213,6 +213,23 @@ jobs:
       - name: Build Firmware via xtask
         run: cargo xtask build --board ${{ matrix.board }} --platform ${{ matrix.platform }}
 
+      # LAN direct is off in the example config, which leaves the ESP's LAN code (the `lan`
+      # feature) out. Lint and build it too, on the example's WiFi ESP32-C3.
+      - name: Make a WiFi config with LAN direct
+        if: matrix.board == 'esp'
+        run: |
+          sed '/^\[network.lan\]/,/^\[/ s/^enabled = false/enabled = true/' \
+            config.toml.example > /tmp/esp-wifi-lan.toml
+          grep -A1 '^\[network.lan\]' /tmp/esp-wifi-lan.toml | grep -q '^enabled = true'
+
+      - name: Run Clippy via xtask (ESP, LAN direct)
+        if: matrix.board == 'esp'
+        run: cargo xtask clippy /tmp/esp-wifi-lan.toml --platform ${{ matrix.platform }}
+
+      - name: Build Firmware via xtask (ESP, LAN direct)
+        if: matrix.board == 'esp'
+        run: cargo xtask build /tmp/esp-wifi-lan.toml --platform ${{ matrix.platform }}
+
       # The example config uses plain MQTT, which leaves the ESP's TLS code (the
       # `mqtt-tls` feature) out. Lint and build it too, on Xtensa over LTE.
       - name: Make throwaway MQTT certificates
