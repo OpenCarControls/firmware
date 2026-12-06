@@ -1,7 +1,7 @@
 //! Board support crate for the ESP32 family.
 //!
 //! Wires the `core-interface` task set to ESP32-specific hardware drivers: BLE
-//! (trouble-host), WiFi or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT and, on WiFi, LAN direct, and CAN buses (TWAI and/or
+//! (trouble-host), WiFi and/or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT and, on WiFi, LAN direct, and CAN buses (TWAI and/or
 //! MCP2515). The public API is kept minimal: [`start`] spawns the core protocol
 //! tasks, and hardware-init functions are re-exported for use by the generated
 //! `main.rs` entry point produced by `xtask`.
@@ -59,7 +59,6 @@ mod hardware {
     pub fn start(spawner: &embassy_executor::Spawner) {
         status_leds::set_flag(status_leds::FLAG_POWER, true);
         spawner.spawn(core_interface::process_ble_commands_task().unwrap());
-        spawner.spawn(core_interface::process_mqtt_commands_task().unwrap());
         spawner.spawn(core_interface::route_responses_task().unwrap());
         spawner.spawn(core_interface::publish_state_task().unwrap());
         spawner.spawn(core_interface::publish_can_access_task().unwrap());

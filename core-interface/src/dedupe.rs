@@ -9,9 +9,7 @@
 //!
 //! The source is the transport-verified one, never the app's: the BLE address, or the
 //! secure channel client's ID, which for a phone is the same `ble:` ID. So a command
-//! resent from BLE to the secure channel (or back) is caught. Plain MQTT has no verified
-//! source, so its commands are keyed with an empty source and only match other MQTT
-//! commands (plain MQTT commands are refused anyway, see `dispatch.rs`).
+//! resent from BLE to the secure channel (or back) is caught.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

@@ -1,6 +1,6 @@
 use crate::{
     Config, LAUNCH_NAME_PREFIX, RustAnalyzerConfig, TargetBuilder, escape_rust_string,
-    firmware_dir, load_transport_contract, parse_broker_url, render_topic_from_template,
+    firmware_dir, load_transport_contract, parse_broker_url,
     validate_ble_transport_contract,
 };
 use serde::Deserialize;
@@ -226,17 +226,6 @@ impl TargetBuilder for Builder {
 
         // Generate network constants and MQTT driver spawn
         let (broker_host, broker_port) = parse_broker_url(&config.network.mqtt.broker_url);
-        let client_id = &config.network.mqtt.client_id;
-        let mqtt_cmd_topic = escape_rust_string(&render_topic_from_template(
-            &transport.mqtt.command_topic_template,
-            client_id,
-            "mqtt.command_topic_template",
-        ));
-        let mqtt_data_topic = escape_rust_string(&render_topic_from_template(
-            &transport.mqtt.data_topic_template,
-            client_id,
-            "mqtt.data_topic_template",
-        ));
         let ble_device_name = pc_hw
             .ble
             .device_name
@@ -244,7 +233,6 @@ impl TargetBuilder for Builder {
             .unwrap_or(transport.ble.service.name.as_str());
         let ble_device_name = escape_rust_string(ble_device_name);
         let broker_host = escape_rust_string(&broker_host);
-        let client_id = escape_rust_string(client_id);
         let paired_phones_file = escape_rust_string(&pc_hw.ble.paired_phones_file);
 
         if pc_hw.ble.max_bonded_phones == 0 || pc_hw.ble.http_port == 0 {
@@ -273,9 +261,6 @@ impl TargetBuilder for Builder {
              const PHONE_VALIDATIONS_FILE: &str = \"{validations_path}\";\n\
              const DEVICE_IDENTITY_FILE: &str = \"{identity_path}\";\n\
              const CLIENT_KEYS_FILE: &str = \"{client_keys_path}\";\n\
-             const MQTT_CLIENT_ID: &str = \"{cid}\";\n\
-             const MQTT_CMD_TOPIC: &str = \"{cmd_topic}\";\n\
-             const MQTT_DATA_TOPIC: &str = \"{data_topic}\";\n\
              const MQTT_USERNAME: &str = \"{user}\";\n\
              const MQTT_PASSWORD: &str = \"{pass}\";",
             host = broker_host,
@@ -290,9 +275,6 @@ impl TargetBuilder for Builder {
             validations_path = escape_rust_string(&pc_hw.phone_validations_file),
             identity_path = escape_rust_string(&pc_hw.device_identity_file),
             client_keys_path = escape_rust_string(&pc_hw.client_keys_file),
-            cid = client_id,
-            cmd_topic = mqtt_cmd_topic,
-            data_topic = mqtt_data_topic,
             user = mqtt_username,
             pass = mqtt_password,
         );
@@ -301,14 +283,10 @@ impl TargetBuilder for Builder {
              .spawn(board_pc::ble_http_task(BLE_HTTP_BIND, BLE_HTTP_PORT, BLE_DEVICE_NAME_BASE, BLE_PAIRING_WINDOW_S).unwrap());\n"
             .to_string();
 
-        let mqtt_driver_spawn = "    core_interface::set_mqtt_client_id(MQTT_CLIENT_ID);\n\
-             \x20   spawner\n\
+        let mqtt_driver_spawn = "    spawner\n\
              .spawn(board_pc::mqtt_driver_task(\n\
              MQTT_BROKER_HOST,\n\
              MQTT_BROKER_PORT,\n\
-             MQTT_CLIENT_ID,\n\
-             MQTT_CMD_TOPIC,\n\
-             MQTT_DATA_TOPIC,\n\
              MQTT_USERNAME,\n\
              MQTT_PASSWORD,\n\
              MQTT_TLS,\n\

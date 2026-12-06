@@ -3,15 +3,14 @@
 //! only, and the key goes away with the phone's bond but not with its validation.
 
 use core_interface::{
-    BLE_TX_CHANNEL, MQTT_TX_CHANNEL, add_paired_phone, approve_can_read_write, clear_paired_phones,
-    client_for_key, client_key_label, confirm_car_fingerprint, confirm_car_identity,
-    device_identity, device_key_id, encode_client_keys, encode_device_identity,
-    forget_phone_validation, handle_ble_message, handle_mqtt_message, init, is_client_key_enrolled,
-    proto, prune_phone_validations, remove_paired_phone, reset_can_access_for_tests,
-    reset_client_keys_for_tests, reset_device_identity_for_tests, reset_phone_trust_for_tests,
-    reset_phone_validation_for_tests, restore_client_keys, restore_device_identity,
-    revoke_car_identity, set_random_source, try_take_client_keys_to_store,
-    validate_phone_for_tests,
+    BLE_TX_CHANNEL, add_paired_phone, approve_can_read_write, clear_paired_phones, client_for_key,
+    client_key_label, confirm_car_fingerprint, confirm_car_identity, device_identity,
+    device_key_id, encode_client_keys, encode_device_identity, forget_phone_validation,
+    handle_ble_message, init, is_client_key_enrolled, proto, prune_phone_validations,
+    remove_paired_phone, reset_can_access_for_tests, reset_client_keys_for_tests,
+    reset_device_identity_for_tests, reset_phone_trust_for_tests, reset_phone_validation_for_tests,
+    restore_client_keys, restore_device_identity, revoke_car_identity, set_random_source,
+    try_take_client_keys_to_store, validate_phone_for_tests,
 };
 use proto::app_to_device::Payload;
 use proto::system_command::Action;
@@ -61,10 +60,8 @@ fn boot() {
     set_random_source(counting_random);
     assert!(restore_device_identity(&[]).is_some());
     core_interface::set_link_up(core_interface::Transport::Ble, true);
-    core_interface::set_link_up(core_interface::Transport::Mqtt, true);
     core_interface::reset_recent_commands_for_tests();
     while BLE_TX_CHANNEL.try_receive().is_ok() {}
-    while MQTT_TX_CHANNEL.try_receive().is_ok() {}
     for phone in [OWNER, SECOND] {
         embassy_futures::block_on(add_paired_phone(phone));
     }
@@ -240,20 +237,6 @@ fn a_bonded_but_not_validated_phone_cannot_enroll() {
     );
     assert!(!is_client_key_enrolled(SECOND));
     assert_eq!(client_for_key(&SECOND_KEY), None);
-}
-
-#[test]
-fn enrollment_over_mqtt_is_ignored() {
-    boot();
-    embassy_futures::block_on(handle_mqtt_message(system_message(
-        OWNER,
-        enroll_cmd(&OWNER_KEY, proto::ClientKind::Phone, "Pixel"),
-    )));
-    assert!(!is_client_key_enrolled(OWNER));
-    assert!(
-        MQTT_TX_CHANNEL.try_receive().is_err(),
-        "no answer over MQTT"
-    );
 }
 
 #[test]

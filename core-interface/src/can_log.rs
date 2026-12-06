@@ -5,7 +5,7 @@
 //!
 //! * the GVRET parser and frame encoder,
 //! * a dedicated frame channel ([`CAN_LOG_CHANNEL`]), kept apart from the vehicle and
-//!   BLE/MQTT queues so a slow SavvyCAN client can never stall them,
+//!   BLE queues so a slow SavvyCAN client can never stall them,
 //! * the session state: while a client is connected, the buses are forced read-only and
 //!   the board drivers stop feeding the vehicle (see [`is_can_logging`]).
 //!

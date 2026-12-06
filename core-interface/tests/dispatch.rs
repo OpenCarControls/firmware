@@ -1,6 +1,6 @@
 use core_interface::{
-    ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, BLE_TX_CHANNEL, MQTT_TX_CHANNEL,
-    SYSTEM_COMMAND_CHANNEL, Transport, handle_ble_message, handle_mqtt_message, init,
+    ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, BLE_TX_CHANNEL, SYSTEM_COMMAND_CHANNEL, Transport,
+    handle_ble_message, init,
     proto::{
         self, CanDebugFilter as ProtoCanDebugFilter, ClearPairedPhonesCommand,
         ListPairedPhonesCommand, RemovePairedPhoneCommand, RestartCommand, SetCanDebugEnabled,
@@ -14,14 +14,13 @@ const PLATFORM_ID: u32 = 0xDEAD_BEEF;
 const WRONG_ID: u32 = 0x0000_0001;
 const MSG_ID: u64 = 42;
 
-/// Fresh dispatcher state: no commands seen yet (tests reuse `MSG_ID`), both links up.
+/// Fresh dispatcher state: no commands seen yet (tests reuse `MSG_ID`), the BLE link up.
 fn setup() {
     init(PLATFORM_ID);
     reset_recent_commands_for_tests();
     embassy_futures::block_on(core_interface::clear_paired_phones());
     core_interface::reset_phone_trust_for_tests();
     set_link_up(Transport::Ble, true);
-    set_link_up(Transport::Mqtt, true);
     while BLE_TX_CHANNEL.try_receive().is_ok() {}
     while SYSTEM_COMMAND_CHANNEL.try_receive().is_ok() {}
 }
@@ -109,15 +108,6 @@ fn ble_wrong_platform_id_drops_message() {
     let bytes = vec![1u8, 2, 3];
     let msg = ble_msg(WRONG_ID, Some(Payload::BasicCommandBytes(bytes)));
     embassy_futures::block_on(handle_ble_message(msg));
-    assert!(BASIC_CMD_CHANNEL.try_receive().is_err());
-}
-
-#[test]
-fn mqtt_wrong_platform_id_drops_message() {
-    setup();
-    let bytes = vec![1u8, 2, 3];
-    let msg = ble_msg(WRONG_ID, Some(Payload::BasicCommandBytes(bytes)));
-    embassy_futures::block_on(handle_mqtt_message(msg));
     assert!(BASIC_CMD_CHANNEL.try_receive().is_err());
 }
 
@@ -263,55 +253,6 @@ fn ble_basic_command_with_empty_source_device_id_is_rejected() {
         resp.status_code,
         proto::CommandStatusCode::RejectedNotValidated as i32
     );
-}
-
-// ── MQTT routing (restrictions) ───────────────────────────────────────────────
-
-#[test]
-fn mqtt_basic_command_is_rejected_until_mqtt_is_authenticated() {
-    setup();
-    while MQTT_TX_CHANNEL.try_receive().is_ok() {}
-    let mut msg = ble_msg(
-        PLATFORM_ID,
-        Some(Payload::BasicCommandBytes(vec![0x11, 0x22])),
-    );
-    msg.message_id = 77;
-    embassy_futures::block_on(handle_mqtt_message(msg));
-    assert!(
-        BASIC_CMD_CHANNEL.try_receive().is_err(),
-        "MQTT command must not reach the vehicle"
-    );
-    let reply = MQTT_TX_CHANNEL
-        .try_receive()
-        .expect("rejected MQTT command not answered");
-    match reply.payload {
-        Some(proto::device_to_app::Payload::CommandResponse(resp)) => {
-            assert_eq!(resp.message_id, 77);
-            assert!(!resp.success);
-            assert_eq!(resp.status_code, proto::CommandStatusCode::Failed as i32);
-            assert!(resp.error_message.contains("MQTT"));
-        }
-        other => panic!("expected CommandResponse, got {other:?}"),
-    }
-}
-
-#[test]
-fn mqtt_system_command_silently_dropped() {
-    setup();
-    let msg = ble_msg(PLATFORM_ID, Some(Payload::SystemCommand(make_system_cmd())));
-    embassy_futures::block_on(handle_mqtt_message(msg));
-    assert!(SYSTEM_COMMAND_CHANNEL.try_receive().is_err());
-    assert!(BASIC_CMD_CHANNEL.try_receive().is_err());
-}
-
-#[test]
-fn mqtt_advanced_command_bytes_silently_dropped() {
-    setup();
-    let bytes = vec![0xFF];
-    let msg = ble_msg(PLATFORM_ID, Some(Payload::AdvancedCommandBytes(bytes)));
-    embassy_futures::block_on(handle_mqtt_message(msg));
-    assert!(ADVANCED_CMD_CHANNEL.try_receive().is_err());
-    assert!(BASIC_CMD_CHANNEL.try_receive().is_err());
 }
 
 // ── Deprecated CAN debug commands ─────────────────────────────────────────────
@@ -553,19 +494,4 @@ fn ble_repeated_system_command_runs_once() {
     }
     assert!(SYSTEM_COMMAND_CHANNEL.try_receive().is_ok());
     assert!(SYSTEM_COMMAND_CHANNEL.try_receive().is_err());
-}
-
-#[test]
-fn mqtt_redelivered_command_is_answered_once() {
-    setup();
-    while MQTT_TX_CHANNEL.try_receive().is_ok() {}
-    for _ in 0..2 {
-        let msg = ble_msg(PLATFORM_ID, Some(Payload::BasicCommandBytes(vec![1])));
-        embassy_futures::block_on(handle_mqtt_message(msg));
-    }
-    assert!(MQTT_TX_CHANNEL.try_receive().is_ok());
-    assert!(
-        MQTT_TX_CHANNEL.try_receive().is_err(),
-        "a QoS 1 redelivery must not be handled again"
-    );
 }

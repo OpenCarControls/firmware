@@ -18,7 +18,7 @@ fn the_same_id_from_another_source_is_not() {
     assert!(!recent.is_duplicate(PHONE_B, 7, 1_000));
     assert!(
         !recent.is_duplicate(&[], 7, 1_000),
-        "MQTT has its own source"
+        "an empty source is a source of its own"
     );
 }
 

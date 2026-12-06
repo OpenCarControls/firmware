@@ -1,7 +1,7 @@
 //! The TLS settings of the MQTT connection, shared by the boards' MQTT drivers.
 //!
 //! Today xtask compiles them into the image from `[network.mqtt]` (see
-//! `docs/mqtt-tls.md`). The setup wizard will later write them to the device over
+//! `docs/mqtt-relay.md`). The setup wizard will later write them to the device over
 //! BLE; the drivers only see this type, so where the bytes come from can change
 //! without touching them.
 

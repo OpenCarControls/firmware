@@ -218,7 +218,10 @@ fn wifi_enabled_default() -> bool {
 #[derive(Deserialize)]
 pub struct MqttConfig {
     pub broker_url: String,
-    pub client_id: String,
+    /// No longer used: the device's MQTT client ID is its device key ID
+    /// (docs/mqtt-relay.md in the contracts). Only read to warn about it.
+    pub client_id: Option<String>,
+    #[serde(default = "auth_mode_default")]
     pub auth_mode: String,
     // Used for mTLS
     pub ca_cert_file: Option<String>,
@@ -229,16 +232,13 @@ pub struct MqttConfig {
     pub password: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub struct TransportConfig {
-    pub mqtt: TransportMqtt,
-    pub ble: TransportBle,
+fn auth_mode_default() -> String {
+    "basic".to_string()
 }
 
 #[derive(Deserialize)]
-pub struct TransportMqtt {
-    pub command_topic_template: String,
-    pub data_topic_template: String,
+pub struct TransportConfig {
+    pub ble: TransportBle,
 }
 
 #[derive(Deserialize)]
@@ -421,10 +421,12 @@ pub fn generate_fd_bus_declarations(buses: &[VehicleCanBus], bus_count: usize) -
         .collect()
 }
 
-/// How the device secures its MQTT connection, from `[network.mqtt]`.
+/// How the device secures its connection to the broker, from `[network.mqtt]`. The relay's
+/// frames are end-to-end encrypted either way: this only protects the broker password and
+/// hides who talks to the device from the network (docs/mqtt-relay.md in the contracts).
 #[derive(Debug, PartialEq)]
 pub enum MqttSecurity {
-    /// `mqtt://`: plain TCP. State and credentials travel unencrypted.
+    /// `mqtt://`: plain TCP. The broker password and the topics travel unencrypted.
     Plain,
     /// `mqtts://`: TLS, the broker verified against `ca`. With `client` (`auth_mode =
     /// "mtls"`) the device also presents its certificate and key.
@@ -442,11 +444,11 @@ pub fn mqtt_security(
 ) -> Result<MqttSecurity, String> {
     let tls = mqtt.broker_url.starts_with("mqtts://");
     let mtls = match mqtt.auth_mode.as_str() {
-        "basic" => false,
+        "none" | "basic" => false,
         "mtls" => true,
         other => {
             return Err(format!(
-                "[network.mqtt].auth_mode must be \"basic\" or \"mtls\", got \"{other}\""
+                "[network.mqtt].auth_mode must be \"none\", \"basic\" or \"mtls\", got \"{other}\""
             ));
         }
     };
@@ -480,8 +482,8 @@ pub fn mqtt_security(
 }
 
 /// The generated `MQTT_TLS` constant (`Option<core_interface::MqttTls>`), and the
-/// username and password to send. mTLS sends none: the broker takes the device's
-/// identity from its certificate.
+/// username and password to send. `none` and mTLS send none: with mTLS the broker takes
+/// the device's identity from its certificate.
 pub fn mqtt_security_code(mqtt: &MqttConfig, security: &MqttSecurity) -> (String, String, String) {
     // Paths are relative to the generated `.app_build/src/main.rs`, hence `../../`.
     let include = |path: &str| {
@@ -492,8 +494,9 @@ pub fn mqtt_security_code(mqtt: &MqttConfig, security: &MqttSecurity) -> (String
         };
         format!("include_bytes!(\"{}\")", escape_rust_string(&path))
     };
-    let user = || escape_rust_string(mqtt.username.as_deref().unwrap_or(""));
-    let pass = || escape_rust_string(mqtt.password.as_deref().unwrap_or(""));
+    let basic = mqtt.auth_mode == "basic";
+    let user = || escape_rust_string(mqtt.username.as_deref().filter(|_| basic).unwrap_or(""));
+    let pass = || escape_rust_string(mqtt.password.as_deref().filter(|_| basic).unwrap_or(""));
     match security {
         MqttSecurity::Plain => (
             "#[allow(dead_code)]\nconst MQTT_TLS: Option<core_interface::MqttTls> = None;"
@@ -538,10 +541,17 @@ pub fn checked_mqtt_security(config: &Config) -> MqttSecurity {
         eprintln!("\u{274c} {e}");
         exit(1);
     });
+    if mqtt.client_id.is_some() {
+        eprintln!(
+            "\u{26a0}\u{fe0f}  [network.mqtt].client_id is no longer used: the device connects with its \
+             device key ID. Remove it from config.toml."
+        );
+    }
     if security == MqttSecurity::Plain {
         eprintln!(
-            "\u{26a0}\u{fe0f}  MQTT uses plain TCP ({}): vehicle state and the broker password \
-             travel unencrypted. Use mqtts:// for a broker outside your own network (docs/mqtt-tls.md).",
+            "\u{2139}\u{fe0f}  MQTT uses plain TCP ({}): the car's state and commands stay end-to-end \
+             encrypted, but the broker password and who talks to the device are visible on the \
+             network. Use mqtts:// for a broker outside your own network (docs/mqtt-relay.md).",
             mqtt.broker_url
         );
     }
@@ -583,17 +593,6 @@ pub fn load_transport_contract() -> TransportConfig {
     let content = fs::read_to_string(path)
         .unwrap_or_else(|_| panic!("Failed to read transport contract: {}", path));
     toml::from_str(&content).expect("Failed to parse transport.toml")
-}
-
-pub fn render_topic_from_template(template: &str, client_id: &str, field_name: &str) -> String {
-    if !template.contains("{client_id}") {
-        eprintln!(
-            "transport.toml {} must include '{{client_id}}': {}",
-            field_name, template
-        );
-        exit(1);
-    }
-    template.replace("{client_id}", client_id)
 }
 
 pub fn escape_rust_string(value: &str) -> String {
@@ -1210,7 +1209,7 @@ mod mqtt_security_tests {
     fn mqtt(url: &str, auth: &str) -> MqttConfig {
         MqttConfig {
             broker_url: url.into(),
-            client_id: "car".into(),
+            client_id: None,
             auth_mode: auth.into(),
             ca_cert_file: Some("certs/ca.pem".into()),
             client_cert_file: Some("certs/client_cert.pem".into()),
@@ -1287,6 +1286,16 @@ mod mqtt_security_tests {
         assert!(code.contains("include_bytes!(\"../../certs/ca.pem\")"));
         assert!(code.contains("key_pem: include_bytes!(\"../../certs/client_key.pem\")"));
         assert_eq!((user.as_str(), pass.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn no_auth_sends_no_password_with_or_without_tls() {
+        for url in ["mqtt://broker", "mqtts://broker"] {
+            let config = mqtt(url, "none");
+            let security = mqtt_security(&config, all_exist).unwrap();
+            let (_, user, pass) = mqtt_security_code(&config, &security);
+            assert_eq!((user.as_str(), pass.as_str()), ("", ""));
+        }
     }
 
     #[test]

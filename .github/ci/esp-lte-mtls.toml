@@ -1,5 +1,6 @@
-# CI only: an ESP32-S3 on LTE with MQTT over mTLS, so the TLS code (the `mqtt-tls`
-# feature, off in the example config) is linted and built on Xtensa. ci.yml makes
+# CI only: an ESP32-S3 on WiFi and LTE (relay with LTE fallback, LAN direct on WiFi)
+# with MQTT over mTLS, so the TLS code (the `mqtt-tls` feature, off in the example
+# config) and the dual uplink are linted and built on Xtensa. ci.yml makes
 # throwaway certificates in /tmp/mqtt-certs first.
 # ==============================================
 #    OPEN CAR INTERFACE - BUILD CONFIGURATION
@@ -83,12 +84,14 @@ interface = "vcan0"
 # ===========================
 
 [network.wifi]
-enabled = false
+enabled = true
 ssid = "YourSSID"
 password = "YourPassword"
 
-# LTE uplink instead of WiFi (one uplink per build: set [network.wifi].enabled = false).
-# Needs a board with a modem, e.g. hardware_profile = "lilygo-t-sim7670g-s3". See docs/lte.md.
+[network.lan]
+enabled = true
+
+# LTE together with WiFi: the relay prefers WiFi and falls back to LTE. See docs/lte.md.
 [network.lte]
 enabled = true
 apn = "your.carrier.apn"
@@ -106,7 +109,6 @@ port = 23
 # Use mqtt:// for basic auth (plain TCP). Use mqtts:// for mTLS.
 broker_url = "mqtts://broker.example.com"
 # Names this device's MQTT topics, and the app learns it over BLE: give each device its own.
-client_id = "dev-car"
 
 # Specify the type of authentication to the broker.
 # - `basic` is for username/password combo (no certs needed)

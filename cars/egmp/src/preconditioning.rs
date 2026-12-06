@@ -725,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn mqtt_cannot_start_it() {
+    fn a_command_without_authorization_cannot_start_it() {
         open_the_gate();
         assert_eq!(
             command(true, None),

@@ -311,7 +311,7 @@ async fn send_can_request(id: StandardId, data: &[u8]) {
 }
 
 /// state update to `VEHICLE_STATE_CHANNEL`, and sends a `CommandResponse` to
-/// `CMD_RESP_CHANNEL`. Both BLE and MQTT may send basic commands.
+/// `CMD_RESP_CHANNEL`. Both BLE and the secure channel may send basic commands.
 #[embassy_executor::task]
 pub async fn handle_basic_commands_task() {
     loop {
@@ -322,7 +322,7 @@ pub async fn handle_basic_commands_task() {
     }
 }
 
-/// `authorization` is the one the command came with: `None` (MQTT) can't send the command's
+/// `authorization` is the one the command came with: `None` (no validated phone) can't send the command's
 /// frame, so the command fails.
 pub async fn process_basic_command(
     bytes: &[u8],

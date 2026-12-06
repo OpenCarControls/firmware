@@ -232,7 +232,7 @@ pub(crate) static CAR_STATE: Mutex<CriticalSectionRawMutex, EgmpCarState> =
 /// these so a busy bus produces at most one publish per `STATE_MIN_PUBLISH_INTERVAL`.
 pub(crate) static STATE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Upper bound on how often state is pushed to BLE/MQTT while CAN data is changing.
+/// Upper bound on how often state is pushed to BLE and the secure channel while CAN data is changing.
 const STATE_MIN_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 /// State is re-published at this interval even when nothing changed.
 const STATE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -346,7 +346,7 @@ pub async fn handle_advanced_commands_task() {
 
 /// Decodes an advanced command, checks its requirements
 /// (`commands::advanced_requirements`) and only then runs it. `authorization` is the one the
-/// command came with: `None` (MQTT) can't send the command's frames, so the command fails.
+/// command came with: `None` (no validated phone) can't send the command's frames, so the command fails.
 pub async fn process_advanced_command(
     bytes: &[u8],
     authorization: Option<core_interface::CommandAuthorization>,

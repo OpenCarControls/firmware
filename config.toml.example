@@ -86,8 +86,9 @@ enabled = true
 ssid = "YourSSID"
 password = "YourPassword"
 
-# LTE uplink instead of WiFi (one uplink per build: set [network.wifi].enabled = false).
-# Needs a board with a modem, e.g. hardware_profile = "lilygo-t-sim7670g-s3". See docs/lte.md.
+# LTE uplink, alone ([network.wifi].enabled = false) or with WiFi: the relay then prefers
+# WiFi and falls back to LTE. Needs a board with a modem, e.g.
+# hardware_profile = "lilygo-t-sim7670g-s3". See docs/lte.md.
 # [network.lte]
 # enabled = true
 # apn = "your.carrier.apn"
@@ -114,15 +115,17 @@ enabled = false
 mdns = true
 
 [network.mqtt]
+# The MQTT relay: any broker carries the app's end-to-end encrypted secure channel to the
+# device, so the broker never sees the state or the commands (docs/mqtt-relay.md). The
+# device's client ID and topics come from its device key ID: nothing to set per device.
 # mqtts:// is MQTT over TLS (port 8883 by default): the broker's certificate is checked
-# against ca_cert_file and its name. mqtt:// is plain TCP (port 1883): state and the
-# password travel unencrypted, so only use it on a network you trust. A broker on the
-# internet (LTE) should use mqtts:// with auth_mode = "mtls". See docs/mqtt-tls.md.
+# against ca_cert_file and its name. mqtt:// is plain TCP (port 1883): the password and
+# who talks to the device are visible on the network. TLS and broker authentication are
+# optional hardening.
 broker_url = "mqtt://192.168.0.100:1883"
-# Names this device's MQTT topics, and the app learns it over BLE: give each device its own.
-client_id = "dev-car"
 
 # How the device authenticates to the broker:
+# - `none`: no credentials
 # - `basic`: username and password (inside TLS with mqtts://)
 # - `mtls`: the client certificate and key below; needs mqtts://. No password is sent.
 auth_mode = "basic"

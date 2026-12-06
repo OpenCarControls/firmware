@@ -15,6 +15,7 @@ fn main() -> Result<()> {
     generate_phone_validation_constants()?;
     generate_secure_channel_constants()?;
     generate_lan_constants()?;
+    generate_relay_constants()?;
 
     Ok(())
 }
@@ -401,6 +402,89 @@ fn generate_lan_constants() -> Result<()> {
              pub const LAN_REPLY_MAGIC: &[u8; 4] = b{reply_magic:?};\n\
              /// Discovery replies sent per second at most.\n\
              pub const LAN_MAX_REPLIES_PER_SECOND: u32 = {max_replies};\n"
+        ),
+    )
+}
+
+/// The MQTT relay's constants (`[mqtt]`, docs/mqtt-relay.md in the contracts), for
+/// `relay.rs`.
+fn generate_relay_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let mqtt = transport
+        .get("mqtt")
+        .expect("transport.toml is missing [mqtt]");
+    let int = |key: &str| {
+        mqtt.get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer mqtt.{key}"))
+    };
+    let string = |key: &str| {
+        mqtt.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                panic!(
+                    "transport.toml is missing string mqtt.{key}; update the contracts submodule"
+                )
+            })
+            .to_string()
+    };
+    let device_topic = string("device_topic_template");
+    let device_filter = string("device_topic_filter");
+    let client_topic = string("client_topic_template");
+    let client_id = string("device_client_id_template");
+    // The relay parses the client key ID from the end of the device topic, and fills the
+    // templates by replacing their placeholders: a change of shape has to change the code.
+    assert!(
+        device_topic.ends_with("/{client_key_id}")
+            && device_topic.matches('{').count() == 2
+            && device_topic.replace("{client_key_id}", "+") == device_filter
+            && client_topic.contains("{device_key_id}")
+            && client_topic.ends_with("/{client_key_id}")
+            && client_id.matches('{').count() == 1
+            && client_id.contains("{device_key_id}"),
+        "transport.toml mqtt topic layout changed; update core_interface::relay"
+    );
+    assert!(
+        int("qos") == 1 && mqtt.get("retain").and_then(|v| v.as_bool()) == Some(false),
+        "transport.toml mqtt.qos or mqtt.retain changed; update the boards' MQTT drivers"
+    );
+    let heartbeat = int("heartbeat_seconds");
+    let activity = int("activity_window_seconds");
+    let min_state = int("min_state_interval_ms");
+    let idle_state = int("idle_state_interval_seconds");
+    let system_repeat = int("system_state_repeat_ms");
+    assert!(
+        heartbeat > 0
+            && activity > heartbeat
+            && min_state >= 0
+            && idle_state > 0
+            && system_repeat > 0,
+        "transport.toml mqtt relay timing out of range"
+    );
+
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("relay.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// Client -> device topic template (`{{device_key_id}}`, `{{client_key_id}}`).\n\
+             pub const RELAY_DEVICE_TOPIC_TEMPLATE: &str = {device_topic:?};\n\
+             /// The filter the device subscribes to (`{{device_key_id}}`).\n\
+             pub const RELAY_DEVICE_TOPIC_FILTER: &str = {device_filter:?};\n\
+             /// Device -> client topic template (`{{device_key_id}}`, `{{client_key_id}}`).\n\
+             pub const RELAY_CLIENT_TOPIC_TEMPLATE: &str = {client_topic:?};\n\
+             /// The device's MQTT client ID template (`{{device_key_id}}`).\n\
+             pub const RELAY_DEVICE_CLIENT_ID_TEMPLATE: &str = {client_id:?};\n\
+             /// A session with an inbound frame this recently is active.\n\
+             pub const RELAY_ACTIVITY_WINDOW_MS: u64 = {activity} * 1_000;\n\
+             /// An active session gets a basic state at most this often.\n\
+             pub const RELAY_MIN_STATE_INTERVAL_MS: u64 = {min_state};\n\
+             /// An idle session gets the newest basic state this often.\n\
+             pub const RELAY_IDLE_STATE_INTERVAL_MS: u64 = {idle_state} * 1_000;\n\
+             /// A relay session gets a system state at least this often (ms), even unchanged.\n\
+             pub const RELAY_SYSTEM_STATE_REPEAT_MS: u64 = {system_repeat};\n"
         ),
     )
 }
