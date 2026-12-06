@@ -180,6 +180,10 @@ mod hardware {
             loop {
                 Timer::after(SESSION_CHECK).await;
                 if core_interface::lan_should_close(conn, now_ms()) {
+                    // A newer connection took the slot back between two checks.
+                    if !core_interface::lan_is_open(conn) {
+                        return "slot taken back";
+                    }
                     return "no session";
                 }
             }

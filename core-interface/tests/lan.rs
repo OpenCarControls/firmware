@@ -8,14 +8,14 @@ use core_interface::{
     add_paired_phone, approve_can_read_write, can_access_state_update, clear_paired_phones,
     confirm_car_fingerprint, confirm_car_identity, device_identity, handle_ble_message, init,
     lan_accept, lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_announcement,
-    lan_mdns_response, lan_mdns_txt, lan_receive_frame, lan_should_close, lan_try_next_frame,
-    newest_session, on_frame, proto, publish_single_state, report_command_availability_at,
-    reset_can_access_for_tests, reset_client_keys_for_tests, reset_command_availability_for_tests,
-    reset_device_identity_for_tests, reset_lan_for_tests, reset_latest_ble_state_for_tests,
-    reset_phone_trust_for_tests, reset_phone_validation_for_tests, reset_secure_channel_for_tests,
-    restore_device_identity, revoke_car_identity, route_single_response,
-    set_can_dev_write_unlocked, set_can_read_only, set_lan_address, set_random_source,
-    validate_phone_for_tests,
+    lan_mdns_instance_name, lan_mdns_response, lan_mdns_txt, lan_receive_frame, lan_should_close,
+    lan_try_next_frame, newest_session, on_frame, proto, publish_single_state,
+    report_command_availability_at, reset_can_access_for_tests, reset_client_keys_for_tests,
+    reset_command_availability_for_tests, reset_device_identity_for_tests, reset_lan_for_tests,
+    reset_latest_ble_state_for_tests, reset_phone_trust_for_tests,
+    reset_phone_validation_for_tests, reset_secure_channel_for_tests, restore_device_identity,
+    revoke_car_identity, route_single_response, set_can_dev_write_unlocked, set_can_read_only,
+    set_lan_address, set_random_source, validate_phone_for_tests,
 };
 use embassy_time::Instant;
 use prost::Message as _;
@@ -275,7 +275,7 @@ fn frames_from_a_link_that_is_not_lan_never_reach_a_lan_connection() {
 // ── What a session is sent ────────────────────────────────────────────────────
 
 #[test]
-fn a_new_session_gets_the_system_state_then_the_full_vehicle_state() {
+fn a_new_session_gets_the_system_state_then_the_basic_vehicle_state() {
     boot();
     report_available();
     set_lan_address(Some("192.168.1.20:4734"));
@@ -287,14 +287,17 @@ fn a_new_session_gets_the_system_state_then_the_full_vehicle_state() {
     assert_eq!(systems[0].lan_address.as_deref(), Some("192.168.1.20:4734"));
     let availability = systems[0].command_availability.as_ref().unwrap();
     assert_eq!(availability.basic[&1], State::Available as i32);
-    assert_eq!(availability.advanced[&2], State::Available as i32);
+    assert_eq!(
+        availability.advanced[&2],
+        State::Unavailable as i32,
+        "advanced commands need Bluetooth"
+    );
     let vehicle = vehicle_states(&msgs);
     assert_eq!(vehicle.len(), 1);
     assert_eq!(vehicle[0].basic_state_bytes, vec![0x08, 0x01]);
-    assert_eq!(
-        vehicle[0].advanced_state_bytes,
-        vec![0x10, 0x02],
-        "the LAN gets the full state, like BLE"
+    assert!(
+        vehicle[0].advanced_state_bytes.is_empty(),
+        "the LAN is the remote tier: basic state only"
     );
     // Nothing more until something changes.
     assert!(owner.receive_all().is_empty());
@@ -364,6 +367,33 @@ fn a_command_over_the_lan_is_dispatched_and_answered_on_its_connection() {
         msgs.iter().any(|m| matches!(
             &m.payload,
             Some(Out::CommandResponse(r)) if r.message_id == message_id && r.success
+        )),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn an_advanced_command_over_the_lan_is_refused() {
+    boot();
+    report_available();
+    let mut owner = connect(OWNER_STATIC);
+    let _ = owner.receive_all();
+    let message_id = next_id();
+    let reply = owner.send(&proto::AppToDevice {
+        message_id,
+        platform_id: PLATFORM_ID,
+        source_device_id: OWNER.to_vec(),
+        payload: Some(Payload::AdvancedCommandBytes(vec![0x08, 0x02])),
+    });
+    assert_eq!(reply, None);
+    assert!(core_interface::ADVANCED_CMD_CHANNEL.try_receive().is_err());
+    let msgs = owner.receive_all();
+    assert!(
+        msgs.iter().any(|m| matches!(
+            &m.payload,
+            Some(Out::CommandResponse(r)) if r.message_id == message_id
+                && !r.success
+                && r.status_code == proto::CommandStatusCode::RejectedUnavailable as i32
         )),
         "{msgs:?}"
     );
@@ -601,6 +631,23 @@ fn mdns_stays_silent_for_anything_else() {
     reset_device_identity_for_tests();
     assert!(ask(&query).is_none());
     assert!(lan_mdns_announcement("OpenCar", ip, 4734).is_none());
+}
+
+#[test]
+fn the_mdns_instance_name_tells_devices_with_the_same_name_apart() {
+    boot();
+    let key_id = device_identity().unwrap().key_id;
+    assert_eq!(
+        lan_mdns_instance_name("OpenCar").unwrap(),
+        format!("OpenCar-{}", &key_id[..4])
+    );
+    assert_eq!(
+        lan_mdns_instance_name("my.car").unwrap(),
+        format!("my-car-{}", &key_id[..4])
+    );
+    assert_eq!(lan_mdns_instance_name(&"x".repeat(80)).unwrap().len(), 63);
+    reset_device_identity_for_tests();
+    assert!(lan_mdns_instance_name("OpenCar").is_none());
 }
 
 // ── Handshake rate ────────────────────────────────────────────────────────────

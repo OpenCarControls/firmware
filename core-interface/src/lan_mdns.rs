@@ -40,24 +40,18 @@ struct Names {
     host: String,
 }
 
-fn names(instance_name: &str, key_id: &str) -> Names {
+fn names(instance_name: &str, key_id: &str) -> Option<Names> {
     let service = format!("{LAN_MDNS_SERVICE}.local");
-    // Two devices with the same name stay apart by their key IDs.
-    let short_id: String = key_id.chars().take(4).collect();
-    let mut instance_label: String = format!("{instance_name}-{short_id}")
-        .chars()
-        .map(|c| if c == '.' { '-' } else { c })
-        .collect();
-    while instance_label.len() > MAX_LABEL {
-        instance_label.pop();
-    }
+    // The same label as every board announces (two devices with the same name stay
+    // apart by their key IDs).
+    let instance_label = crate::lan::lan_mdns_instance_name(instance_name)?;
     let instance = format!("{instance_label}.{service}");
     let host = format!("opencar-{key_id}.local");
-    Names {
+    Some(Names {
         service,
         instance,
         host,
-    }
+    })
 }
 
 /// The reply to the mDNS `query`, from a querier on port 5353 (`legacy_unicast` false) or
@@ -72,7 +66,7 @@ pub fn lan_mdns_response(
     port: u16,
 ) -> Option<Vec<u8>> {
     let txt = lan_mdns_txt()?;
-    let names = names(instance_name, &txt[0].1);
+    let names = names(instance_name, &txt[0].1)?;
     if query.len() < 12 {
         return None;
     }
@@ -118,7 +112,7 @@ pub fn lan_mdns_response(
 /// when its address is new. `None` without an identity.
 pub fn lan_mdns_announcement(instance_name: &str, ipv4: [u8; 4], port: u16) -> Option<Vec<u8>> {
     let txt = lan_mdns_txt()?;
-    let names = names(instance_name, &txt[0].1);
+    let names = names(instance_name, &txt[0].1)?;
     let mut out = Vec::with_capacity(256);
     header(&mut out, [0, 0], 0);
     records(&mut out, &names, &txt, ipv4, port, false);
