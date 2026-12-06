@@ -13,6 +13,7 @@
 
 #[cfg(feature = "hardware")]
 mod hardware {
+    use alloc::collections::VecDeque;
     use alloc::string::String;
 
     use core_interface::MqttTls;
@@ -29,7 +30,8 @@ mod hardware {
         client::MqttError,
         client::event::Event,
         client::options::{
-            ConnectOptions, PublicationOptions, SubscriptionOptions, TopicReference,
+            ConnectOptions, DisconnectOptions, PublicationOptions, SubscriptionOptions,
+            TopicReference,
         },
         types::{MqttBinary, MqttString, TopicFilter, TopicName},
     };
@@ -214,6 +216,10 @@ mod hardware {
         }
     }
 
+    /// How many frames wait for the broker to acknowledge earlier ones. A stalled uplink
+    /// fills it; what doesn't fit is dropped and the client handshakes again.
+    const MAX_PENDING_FRAMES: usize = 8;
+
     /// One session with the broker for the relay (docs/mqtt-relay.md in the contracts):
     /// connects with the device's client ID, subscribes to its device topics, then moves
     /// secure channel frames both ways until an error, at which point it returns
@@ -274,6 +280,42 @@ mod hardware {
                 log::warn!("MQTT: subscribe failed: {:?}", e);
             })?;
 
+        // The broker may refuse the subscription (its ACL) and keep the connection open.
+        // A cancelled poll is fine here: the session ends.
+        let subscribed = embassy_time::with_timeout(Duration::from_secs(15), async {
+            loop {
+                match client.poll().await {
+                    Ok(Event::Suback(suback)) => return Ok(suback.reason_code),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await;
+        match subscribed {
+            Ok(Ok(reason)) if reason.is_success() => {}
+            Ok(Ok(reason)) => {
+                log::warn!(
+                    "MQTT: the broker refused the subscription to '{}' ({:?}): check its ACL; retrying in 60s",
+                    filter,
+                    reason
+                );
+                let _ = client.disconnect(&DisconnectOptions::new()).await;
+                // Retrying can't help until the broker's settings change: save mobile data.
+                // The caller waits 5 s more.
+                embassy_time::Timer::after(Duration::from_secs(55)).await;
+                return Err(());
+            }
+            Ok(Err(e)) => {
+                log::warn!("MQTT: subscribe failed: {:?}", e);
+                return Err(());
+            }
+            Err(_timeout) => {
+                log::warn!("MQTT: the broker didn't answer the subscription");
+                return Err(());
+            }
+        }
+
         let Some(relay) = core_interface::relay_connect() else {
             return Err(());
         };
@@ -282,9 +324,9 @@ mod hardware {
         let result = async {
             let keepalive = Duration::from_secs(55);
             let mut last_ping = Instant::now();
-            // A frame the client couldn't take yet (too many publications waiting for
-            // their PUBACK): sent once the broker acknowledges one.
-            let mut pending: Option<core_interface::RelayFrame> = None;
+            // Frames the client couldn't take yet (too many publications waiting for their
+            // PUBACK), oldest first: sent once the broker acknowledges one.
+            let mut pending: VecDeque<core_interface::RelayFrame> = VecDeque::new();
             let mut preferred_up_since: Option<Instant> = None;
             loop {
                 if !current.is_config_up() {
@@ -305,7 +347,7 @@ mod hardware {
                 // Publish what is ready before polling inbound: responses and system
                 // state first, then the vehicle state, as the relay decides.
                 loop {
-                    let Some(frame) = pending.take().or_else(|| {
+                    let Some(frame) = pending.pop_front().or_else(|| {
                         core_interface::relay_try_next_frame(relay, Instant::now().as_millis())
                     }) else {
                         break;
@@ -320,7 +362,7 @@ mod hardware {
                     {
                         Ok(_) => {}
                         Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
-                            pending = Some(frame);
+                            pending.push_front(frame);
                             break;
                         }
                         Err(e) => {
@@ -383,11 +425,16 @@ mod hardware {
                                 .await
                             {
                                 Ok(_) => {}
-                                // The client handshakes again after its timeout.
+                                // Sent before anything newer, so a handshake response still
+                                // comes before its session's first frames.
                                 Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
-                                    log::warn!(
-                                        "MQTT: too many publications in flight, reply dropped"
-                                    );
+                                    if pending.len() < MAX_PENDING_FRAMES {
+                                        pending.push_back(reply);
+                                    } else {
+                                        log::warn!(
+                                            "MQTT: too many publications in flight, reply dropped"
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     log::warn!("MQTT: publish failed: {:?}", e);
