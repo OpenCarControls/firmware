@@ -7,7 +7,7 @@ use crate::channels::{
 };
 use crate::dedupe::is_duplicate_command;
 use crate::proto;
-use crate::routing::{send_to, try_send_to};
+use crate::routing::send_to;
 use crate::types::{InboundCommand, Transport};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
