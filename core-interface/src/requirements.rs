@@ -7,7 +7,7 @@
 //! [`rejection_response`] turns into a failed `CommandResponse` and [`try_send_response`]
 //! queues without ever blocking.
 //!
-//! The BLE/MQTT dispatcher already refuses commands while the device is read-only (the CAN
+//! The BLE and secure channel dispatchers already refuses commands while the device is read-only (the CAN
 //! read-write policy, `can_access.rs`). The check here repeats that against the live flag,
 //! because a command can wait in the queue while the policy changes, and adds what only the
 //! vehicle knows: how fresh its state is and what the car must be doing.
@@ -324,7 +324,7 @@ pub fn rejection_response(message_id: u64, rejection: &Rejection) -> proto::Comm
 /// full and the response was dropped.
 ///
 /// Use this for responses to commands that did nothing (rejections): blocking on a full
-/// channel would stall the command handler behind the router and the BLE/MQTT drivers, which
+/// channel would stall the command handler behind the router and the BLE driver, which
 /// backs up `BASIC_CMD_CHANNEL` and from there the BLE dispatcher. A dropped rejection costs
 /// the app a retry; nothing was sent to the car.
 pub fn try_send_response(transport: Transport, response: proto::CommandResponse) -> bool {

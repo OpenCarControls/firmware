@@ -280,14 +280,30 @@ fn unknown_session_frame(session_id: &[u8; 4]) -> Vec<u8> {
 
 /// Handles one frame received on `link` at `now_ms`.
 pub fn on_frame(link: ChannelLink, frame: &[u8], now_ms: u64) -> FrameOutcome {
+    on_frame_from(link, frame, now_ms, None)
+}
+
+/// Handles one frame received on `link` at `now_ms`, from a transport that names its
+/// sender: the MQTT relay, whose topic carries the client's key ID. A handshake init whose
+/// client key doesn't have `client_key_id` is dropped, like one for an unknown key.
+pub fn on_frame_from(
+    link: ChannelLink,
+    frame: &[u8],
+    now_ms: u64,
+    client_key_id: Option<&str>,
+) -> FrameOutcome {
     if frame.len() < FRAME_HEADER_BYTES || frame.len() > MAX_FRAME_BYTES {
         return FrameOutcome::Drop;
     }
     let session_id: [u8; 4] = frame[1..FRAME_HEADER_BYTES].try_into().unwrap_or_default();
     match frame[0] {
-        FRAME_HANDSHAKE_INIT => {
-            on_handshake_init(link, session_id, &frame[FRAME_HEADER_BYTES..], now_ms)
-        }
+        FRAME_HANDSHAKE_INIT => on_handshake_init(
+            link,
+            session_id,
+            &frame[FRAME_HEADER_BYTES..],
+            now_ms,
+            client_key_id,
+        ),
         FRAME_TRANSPORT => on_transport(link, session_id, frame, now_ms),
         _ => FrameOutcome::Drop,
     }
@@ -298,6 +314,7 @@ fn on_handshake_init(
     session_id: [u8; 4],
     message1: &[u8],
     now_ms: u64,
+    client_key_id: Option<&str>,
 ) -> FrameOutcome {
     // Before any X25519 work: anyone who can reach a transport can send inits.
     if !take_handshake_budget(now_ms) {
@@ -306,7 +323,7 @@ fn on_handshake_init(
     let Some(ephemeral) = fresh_ephemeral() else {
         return FrameOutcome::Drop;
     };
-    on_handshake_init_with(link, session_id, message1, now_ms, ephemeral)
+    on_handshake_init_with(link, session_id, message1, now_ms, ephemeral, client_key_id)
 }
 
 /// Counts a handshake init against [`MAX_HANDSHAKE_INITS_PER_SECOND`]: whether it may be
@@ -343,6 +360,7 @@ fn on_handshake_init_with(
     message1: &[u8],
     now_ms: u64,
     device_ephemeral: StaticSecret,
+    client_key_id: Option<&str>,
 ) -> FrameOutcome {
     let (Some(device_static), Some(identity)) = (
         crate::identity::device_static_secret(),
@@ -357,6 +375,10 @@ fn on_handshake_init_with(
         &device_ephemeral,
         message1,
         |client_static| {
+            // The relay's topic named a client: it must be this key's.
+            if client_key_id.is_some_and(|id| crate::identity::device_key_id(client_static) != id) {
+                return false;
+            }
             client = crate::client_keys::client_for_key(client_static);
             // Only phones for now; hubs can't enroll yet.
             client
@@ -537,6 +559,43 @@ pub fn newest_session(link: ChannelLink, now_ms: u64) -> Option<(SessionHandle, 
     })
 }
 
+/// The session with `session_id` on `link`, while it is open.
+pub fn session_by_id(link: ChannelLink, session_id: &[u8; 4]) -> Option<SessionHandle> {
+    let now_ms = embassy_time::Instant::now().as_millis();
+    SESSIONS.lock(|sessions| {
+        let sessions = sessions.borrow();
+        let slot = sessions.find(link, session_id)?;
+        let s = sessions.slots[slot].as_ref()?;
+        (!s.expired(now_ms) && s.key_still_enrolled()).then_some(SessionHandle {
+            slot: slot as u8,
+            generation: s.generation,
+        })
+    })
+}
+
+/// When `session` last received a valid transport frame (or was made), while it is open.
+pub fn session_last_received_ms(session: SessionHandle) -> Option<u64> {
+    SESSIONS.lock(|sessions| sessions.borrow_mut().get(session).map(|s| s.last_active_ms))
+}
+
+/// The ID of `session`'s client (a phone's `ble:` ID), while it is open.
+pub fn session_client_id(session: SessionHandle) -> Option<Vec<u8>> {
+    SESSIONS.lock(|sessions| {
+        sessions
+            .borrow_mut()
+            .get(session)
+            .map(|s| s.client_id.clone())
+    })
+}
+
+/// The key ID of `session`'s client (see [`crate::device_key_id`]), while it is open: it
+/// names the client's topic on the relay.
+pub fn session_client_key_id(session: SessionHandle) -> Option<alloc::string::String> {
+    let client_static =
+        SESSIONS.lock(|sessions| sessions.borrow_mut().get(session).map(|s| s.client_static))?;
+    Some(crate::identity::device_key_id(&client_static))
+}
+
 /// The link carrying `session`, while it is open.
 fn session_link(session: SessionHandle) -> Option<ChannelLink> {
     SESSIONS.lock(|sessions| sessions.borrow_mut().get(session).map(|s| s.link))
@@ -561,8 +620,18 @@ pub fn secure_session_count() -> usize {
 /// Hands one received frame to the channel and the dispatcher: returns the bytes to send
 /// back on `link`, if any. The entry point for transports.
 pub async fn process_secure_frame(link: ChannelLink, frame: &[u8]) -> Option<Vec<u8>> {
+    process_secure_frame_from(link, frame, None).await
+}
+
+/// [`process_secure_frame`] for a transport that names the frame's sender (see
+/// [`on_frame_from`]).
+pub async fn process_secure_frame_from(
+    link: ChannelLink,
+    frame: &[u8],
+    client_key_id: Option<&str>,
+) -> Option<Vec<u8>> {
     let now_ms = embassy_time::Instant::now().as_millis();
-    match on_frame(link, frame, now_ms) {
+    match on_frame_from(link, frame, now_ms, client_key_id) {
         FrameOutcome::Drop => None,
         FrameOutcome::Reply(reply) => Some(reply),
         FrameOutcome::Message(session, message) => {
@@ -583,7 +652,13 @@ pub(crate) fn try_queue(session: SessionHandle, msg: proto::DeviceToApp) -> bool
             kind: LinkKind::Lan,
             connection,
         }) => crate::lan::try_queue(connection as usize, session, msg),
-        Some(_) => SECURE_TX_CHANNEL.try_send((session, msg)).is_ok(),
+        Some(_) => {
+            let queued = SECURE_TX_CHANNEL.try_send((session, msg)).is_ok();
+            if queued {
+                crate::relay::wake();
+            }
+            queued
+        }
         None => false,
     }
 }
@@ -607,6 +682,7 @@ pub fn on_handshake_init_for_tests(
         &frame[FRAME_HEADER_BYTES..],
         now_ms,
         StaticSecret::from(device_ephemeral),
+        None,
     )
 }
 

@@ -4,14 +4,13 @@
 //! in `can_access_production.rs`, a separate process, since that is set once per boot.
 
 use core_interface::{
-    BLE_TX_CHANNEL, CanLogSession, MQTT_TX_CHANNEL, add_paired_phone, approve_can_read_write,
-    can_access_state, can_read_write_approval, clear_paired_phones, confirm_car_fingerprint,
-    confirm_car_identity, handle_ble_message, handle_mqtt_message, has_can_dev_write_lock, init,
-    is_can_bus_read_only, is_can_dev_write_unlocked, is_can_read_only,
-    is_car_fingerprint_confirmed, proto, publish_can_access_state, remove_paired_phone,
-    reset_can_access_for_tests, restore_can_read_write_approval, revoke_can_read_write_approval,
-    revoke_car_identity, set_can_dev_write_unlocked, set_can_read_only,
-    try_take_can_read_write_approval_to_store,
+    BLE_TX_CHANNEL, CanLogSession, add_paired_phone, approve_can_read_write, can_access_state,
+    can_read_write_approval, clear_paired_phones, confirm_car_fingerprint, confirm_car_identity,
+    handle_ble_message, has_can_dev_write_lock, init, is_can_bus_read_only,
+    is_can_dev_write_unlocked, is_can_read_only, is_car_fingerprint_confirmed, proto,
+    publish_can_access_state, remove_paired_phone, reset_can_access_for_tests,
+    restore_can_read_write_approval, revoke_can_read_write_approval, revoke_car_identity,
+    set_can_dev_write_unlocked, set_can_read_only, try_take_can_read_write_approval_to_store,
 };
 use proto::CanReadWriteApproval as Approval;
 use proto::app_to_device::Payload;
@@ -25,7 +24,6 @@ const STRANGER: &[u8] = b"ble:\x0A\x0B\x0C\x0D\x0E\x0F";
 
 fn drain_tx() {
     while BLE_TX_CHANNEL.try_receive().is_ok() {}
-    while MQTT_TX_CHANNEL.try_receive().is_ok() {}
 }
 
 /// Boot state: nothing identified, approved or unlocked, no phones, bus locked.
@@ -37,7 +35,6 @@ fn boot() {
     core_interface::reset_phone_trust_for_tests();
     set_can_read_only(true);
     core_interface::set_link_up(core_interface::Transport::Ble, true);
-    core_interface::set_link_up(core_interface::Transport::Mqtt, true);
     core_interface::reset_recent_commands_for_tests();
     drain_tx();
 }
@@ -376,28 +373,6 @@ fn a_phone_that_is_not_bonded_cannot_approve_or_unlock() {
     assert!(!is_can_dev_write_unlocked());
 }
 
-#[test]
-fn mqtt_can_never_approve_unlock_or_revoke() {
-    boot();
-    embassy_futures::block_on(add_paired_phone(PHONE));
-    identify(CAR_A);
-    // Even with a bonded phone's id: MQTT drops every system command.
-    embassy_futures::block_on(handle_mqtt_message(approve_cmd(PHONE, true)));
-    embassy_futures::block_on(handle_mqtt_message(unlock_cmd(PHONE, true)));
-    assert_eq!(can_read_write_approval(), Approval::NotApproved);
-    assert!(!is_can_dev_write_unlocked());
-    assert!(BLE_TX_CHANNEL.try_receive().is_err());
-    assert!(MQTT_TX_CHANNEL.try_receive().is_err());
-
-    // Nor take an approval away.
-    read_write_for(CAR_A);
-    embassy_futures::block_on(add_paired_phone(PHONE));
-    embassy_futures::block_on(handle_mqtt_message(approve_cmd(PHONE, false)));
-    embassy_futures::block_on(handle_mqtt_message(unlock_cmd(PHONE, false)));
-    assert_eq!(can_read_write_approval(), Approval::Approved);
-    assert!(!is_can_read_only());
-}
-
 // ── What the app sees ─────────────────────────────────────────────────────────
 
 #[test]
@@ -437,7 +412,6 @@ fn access_state_is_published_on_change_and_only_over_ble() {
 
     identify(CAR_A);
     assert!(publish_can_access_state(3));
-    assert!(MQTT_TX_CHANNEL.try_receive().is_err());
     drain_tx();
 }
 

@@ -7,7 +7,6 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Ble,
-    Mqtt,
     /// A session of the secure channel, whichever transport carries its frames (see
     /// `secure_channel.rs`). Its messages go to its LAN connection's queue (`lan.rs`), or to
     /// `SECURE_TX_CHANNEL` for the relay.
@@ -21,13 +20,12 @@ pub struct InboundCommand {
     /// Which transport delivered this command.
     pub transport: Transport,
     /// The transport-verified sender: the BLE source device, or the secure channel
-    /// client's ID (a phone's `ble:` ID). Empty over MQTT.
+    /// client's ID (a phone's `ble:` ID).
     pub source_device_id: Vec<u8>,
     /// Raw encoded bytes of the vehicle-specific command proto message.
     pub bytes: Vec<u8>,
     /// Set by the dispatcher for a command from a phone validated for this car: what the
     /// vehicle needs to send the command's frames ([`crate::CanTxFrame::command`]).
-    /// `None` over MQTT, which has no phone identity.
     pub authorization: Option<crate::can_tx::CommandAuthorization>,
 }
 
@@ -62,7 +60,7 @@ pub struct CanFilter {
 /// Encoded vehicle state produced by the vehicle crate and consumed by
 /// `publish_state_task` to build outbound `DeviceToApp` messages.
 pub struct VehicleStatePayload {
-    /// Encoded `BasicState` bytes — sent over both BLE and MQTT.
+    /// Encoded `BasicState` bytes — sent over BLE and the secure channel.
     pub basic: Vec<u8>,
     /// Encoded `AdvancedState` bytes — sent over BLE only.
     pub advanced: Vec<u8>,

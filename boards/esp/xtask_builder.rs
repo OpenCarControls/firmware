@@ -1,6 +1,6 @@
 use crate::{
     Config, LAUNCH_NAME_PREFIX, RustAnalyzerConfig, TargetBuilder, escape_rust_string,
-    firmware_dir, load_transport_contract, parse_broker_url, render_topic_from_template,
+    firmware_dir, load_transport_contract, parse_broker_url,
     validate_ble_transport_contract,
 };
 use serde::Deserialize;
@@ -597,17 +597,6 @@ impl TargetBuilder for Builder {
 
         // Generate network constants and WiFi/MQTT driver spawn
         let (broker_host, broker_port) = parse_broker_url(&config.network.mqtt.broker_url);
-        let client_id = &config.network.mqtt.client_id;
-        let mqtt_cmd_topic = escape_rust_string(&render_topic_from_template(
-            &transport.mqtt.command_topic_template,
-            client_id,
-            "mqtt.command_topic_template",
-        ));
-        let mqtt_data_topic = escape_rust_string(&render_topic_from_template(
-            &transport.mqtt.data_topic_template,
-            client_id,
-            "mqtt.data_topic_template",
-        ));
 
         let ble_device_name = esp_hw
             .ble
@@ -646,7 +635,6 @@ impl TargetBuilder for Builder {
         let wifi_ssid = escape_rust_string(wifi_ssid);
         let wifi_password = escape_rust_string(config.network.wifi.password.as_deref().unwrap_or(""));
         let broker_host = escape_rust_string(&broker_host);
-        let client_id = escape_rust_string(client_id);
 
         let ble_constants = format!(
             "const BLE_DEVICE_NAME_BASE: &str = \"{ble_name}\";\n\
@@ -707,18 +695,12 @@ impl TargetBuilder for Builder {
                 "{uplink}\
                  const MQTT_BROKER_HOST: &str = \"{host}\";\n\
                  const MQTT_BROKER_PORT: u16 = {port};\n\
-                 const MQTT_CLIENT_ID: &str = \"{cid}\";\n\
-                 const MQTT_CMD_TOPIC: &str = \"{cmd_topic}\";\n\
-                 const MQTT_DATA_TOPIC: &str = \"{data_topic}\";\n\
                  const MQTT_USERNAME: &str = \"{user}\";\n\
                  const MQTT_PASSWORD: &str = \"{pass}\";\n\
                  {ble}",
                 uplink = uplink_constants,
                 host = broker_host,
                 port = broker_port,
-                cid = client_id,
-                cmd_topic = mqtt_cmd_topic,
-                data_topic = mqtt_data_topic,
                 user = mqtt_username,
                 pass = mqtt_password,
                 ble = ble_constants,
@@ -758,15 +740,11 @@ impl TargetBuilder for Builder {
 
         let mqtt_driver_spawn = if uplink != Uplink::None {
             concat!(
-                "    core_interface::set_mqtt_client_id(MQTT_CLIENT_ID);\n",
                 "    spawner\n",
                 "        .spawn(board_esp::mqtt_driver_task(\n",
                 "            net_stack,\n",
                 "            MQTT_BROKER_HOST,\n",
                 "            MQTT_BROKER_PORT,\n",
-                "            MQTT_CLIENT_ID,\n",
-                "            MQTT_CMD_TOPIC,\n",
-                "            MQTT_DATA_TOPIC,\n",
                 "            MQTT_USERNAME,\n",
                 "            MQTT_PASSWORD,\n",
                 "            MQTT_TLS,\n",
