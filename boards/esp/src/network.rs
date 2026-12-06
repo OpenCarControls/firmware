@@ -5,10 +5,11 @@
 //! LTE uplink (`modem::init_lte`) creates the same kind of stack over PPP instead. LAN
 //! direct (`lan.rs`) runs on the WiFi stack.
 //!
-//! `mqtt_driver_task` connects to the MQTT broker over TCP on whichever stack it is
-//! given (with TLS through MbedTLS for `mqtts://`, see `docs/mqtt-relay.md`), subscribes
-//! to the device's relay topics, and moves secure channel frames between the broker and
-//! `core_interface`'s relay. It reconnects from scratch on any session failure.
+//! `mqtt_driver_task` connects to the MQTT broker over TCP (with TLS through MbedTLS for
+//! `mqtts://`, see `docs/mqtt-relay.md`), on WiFi when a build has both uplinks and WiFi
+//! is up, on LTE otherwise. It subscribes to the device's relay topics and moves secure
+//! channel frames between the broker and `core_interface`'s relay, and reconnects from
+//! scratch on any session failure.
 
 #[cfg(feature = "hardware")]
 mod hardware {
@@ -217,10 +218,16 @@ mod hardware {
     /// connects with the device's client ID, subscribes to its device topics, then moves
     /// secure channel frames both ways until an error, at which point it returns
     /// `Err(())` so the caller reconnects. Nothing but frames is sent or accepted.
+    ///
+    /// The session also ends when `current` (the stack it runs on) loses its
+    /// configuration, and, on the fallback uplink, once `preferred` has been up for
+    /// [`PREFERRED_SETTLE`]: the driver then reconnects on the preferred one.
     async fn run_mqtt_session<N: embedded_io_async::Read + embedded_io_async::Write>(
         network: N,
         username: &'static str,
         password: &'static str,
+        current: &'static NetStack,
+        preferred: Option<&'static NetStack>,
     ) -> Result<(), ()> {
         use embassy_time::{Duration, Instant};
 
@@ -278,7 +285,23 @@ mod hardware {
             // A frame the client couldn't take yet (too many publications waiting for
             // their PUBACK): sent once the broker acknowledges one.
             let mut pending: Option<core_interface::RelayFrame> = None;
+            let mut preferred_up_since: Option<Instant> = None;
             loop {
+                if !current.is_config_up() {
+                    log::info!("MQTT: the uplink went down");
+                    return Err(());
+                }
+                if let Some(preferred) = preferred {
+                    if preferred.is_config_up() {
+                        let since = *preferred_up_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= PREFERRED_SETTLE {
+                            log::info!("MQTT: WiFi is back, moving the relay to it");
+                            return Ok(());
+                        }
+                    } else {
+                        preferred_up_since = None;
+                    }
+                }
                 // Publish what is ready before polling inbound: responses and system
                 // state first, then the vehicle state, as the relay decides.
                 loop {
@@ -371,11 +394,49 @@ mod hardware {
         result
     }
 
+    /// How long WiFi must stay up before the relay leaves LTE for it, so a flaky WiFi at
+    /// the edge of its range doesn't make the relay bounce between the two.
+    const PREFERRED_SETTLE: embassy_time::Duration = embassy_time::Duration::from_secs(20);
+
+    /// The stack to connect on: `stack` when it is up, else `fallback` when it is up,
+    /// waiting for either. Also whether it is the fallback.
+    async fn pick_uplink(
+        stack: &'static NetStack,
+        fallback: Option<&'static NetStack>,
+    ) -> (&'static NetStack, bool) {
+        loop {
+            if stack.is_config_up() {
+                return (stack, false);
+            }
+            if let Some(fallback) = fallback
+                && fallback.is_config_up()
+            {
+                return (fallback, true);
+            }
+            log::debug!("MQTT: waiting for network...");
+            match fallback {
+                None => stack.wait_config_up().await,
+                Some(fallback) => {
+                    embassy_futures::select::select(
+                        stack.wait_config_up(),
+                        fallback.wait_config_up(),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     /// Public MQTT driver task. Waits for the network, resolves the broker, opens a TCP connection to the
     /// broker, runs the session, and reconnects on any failure.
+    ///
+    /// `stack` is the preferred uplink (WiFi, or the build's only one). A build with WiFi
+    /// and LTE passes the LTE stack as `fallback`: the relay runs on WiFi while it is up,
+    /// on LTE otherwise, and moves back to WiFi once WiFi has been up for a while.
     #[embassy_executor::task]
     pub async fn mqtt_driver_task(
         stack: &'static NetStack,
+        fallback: Option<&'static NetStack>,
         broker_host: &'static str,
         broker_port: u16,
         username: &'static str,
@@ -407,16 +468,20 @@ mod hardware {
         let mut tx_buffer = [0u8; TCP_TX];
 
         loop {
-            if !stack.is_config_up() {
-                log::debug!("MQTT: waiting for network...");
-                stack.wait_config_up().await;
+            let (uplink, on_fallback) = pick_uplink(stack, fallback).await;
+            let preferred = on_fallback.then_some(stack);
+            if fallback.is_some() {
+                log::info!(
+                    "MQTT: using {}",
+                    if on_fallback { "LTE" } else { "WiFi" }
+                );
             }
 
-            let mut socket = TcpSocket::new(*stack, &mut rx_buffer, &mut tx_buffer);
+            let mut socket = TcpSocket::new(*uplink, &mut rx_buffer, &mut tx_buffer);
             socket.set_timeout(Some(embassy_time::Duration::from_secs(30)));
 
             // Numeric addresses are returned as they are, without a query.
-            let addr = match stack.dns_query(broker_host, DnsQueryType::A).await {
+            let addr = match uplink.dns_query(broker_host, DnsQueryType::A).await {
                 Ok(addrs) if !addrs.is_empty() => addrs[0],
                 Ok(_) | Err(_) => {
                     log::warn!("MQTT: can't resolve '{}', retrying in 10s", broker_host);
@@ -434,10 +499,10 @@ mod hardware {
             }
 
             #[cfg(not(feature = "mqtt-tls"))]
-            let result = run_mqtt_session(socket, username, password).await;
+            let result = run_mqtt_session(socket, username, password, uplink, preferred).await;
             #[cfg(feature = "mqtt-tls")]
             let result = match &tls {
-                None => run_mqtt_session(socket, username, password).await,
+                None => run_mqtt_session(socket, username, password, uplink, preferred).await,
                 Some(setup) => {
                     match mbedtls_rs::Session::new(
                         setup.tls.reference(),
@@ -462,16 +527,18 @@ mod hardware {
                                     "MQTT: TLS established, {} B heap free",
                                     esp_alloc::HEAP.free()
                                 );
-                                run_mqtt_session(session, username, password).await
+                                run_mqtt_session(session, username, password, uplink, preferred)
+                                    .await
                             }
                         },
                     }
                 }
             };
+            // Ok means the session left LTE for WiFi: reconnect at once.
             if result.is_err() {
                 log::info!("MQTT: session ended, reconnecting in 5s");
+                Timer::after(Duration::from_secs(5)).await;
             }
-            Timer::after(Duration::from_secs(5)).await;
         }
     }
 

@@ -11,7 +11,7 @@ enabled = true
 mdns = true
 ```
 
-Off by default. It works on the PC board and on ESP WiFi builds. An LTE build never has it (one uplink per build, and a carrier network doesn't let the phone reach the device): xtask says so and leaves it out.
+Off by default. It works on the PC board and on ESP builds that join WiFi, including those that also join LTE (LAN direct then runs on WiFi only). An LTE-only build never has it (a carrier network doesn't let the phone reach the device): xtask says so and leaves it out.
 
 ## How it fits together
 

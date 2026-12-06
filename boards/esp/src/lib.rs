@@ -1,7 +1,7 @@
 //! Board support crate for the ESP32 family.
 //!
 //! Wires the `core-interface` task set to ESP32-specific hardware drivers: BLE
-//! (trouble-host), WiFi or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT and, on WiFi, LAN direct, and CAN buses (TWAI and/or
+//! (trouble-host), WiFi and/or LTE (esp-radio or a PPP modem, + embassy-net) with MQTT and, on WiFi, LAN direct, and CAN buses (TWAI and/or
 //! MCP2515). The public API is kept minimal: [`start`] spawns the core protocol
 //! tasks, and hardware-init functions are re-exported for use by the generated
 //! `main.rs` entry point produced by `xtask`.
