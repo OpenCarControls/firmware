@@ -220,3 +220,31 @@ fn buffered_io_reads_through_the_buffer() {
     io.consume(2);
     assert_eq!(block_on(io.fill_buf()).unwrap(), b"");
 }
+
+/// Gives its chunks one read at a time; an empty chunk is a read that has to wait.
+struct Chunks(VecDeque<&'static [u8]>);
+
+impl ErrorType for Chunks {
+    type Error = core::convert::Infallible;
+}
+
+impl Read for Chunks {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let chunk = self.0.pop_front().unwrap_or_default();
+        if chunk.is_empty() {
+            core::future::pending::<()>().await;
+        }
+        buf[..chunk.len()].copy_from_slice(chunk);
+        Ok(chunk.len())
+    }
+}
+
+#[test]
+fn a_cancelled_wait_does_not_repeat_old_bytes() {
+    let mut io = BufferedIo::<_, 16>::new(Chunks([&b"old"[..], b"", b"new"].into()));
+    assert_eq!(block_on(io.fill_buf()).unwrap(), b"old");
+    io.consume(3);
+    // What PPP does when it has something to send while waiting.
+    assert!(embassy_futures::poll_once(io.fill_buf()).is_pending());
+    assert_eq!(block_on(io.fill_buf()).unwrap(), b"new");
+}

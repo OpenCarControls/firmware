@@ -35,7 +35,10 @@ impl<T: ErrorType, const N: usize> ErrorType for BufferedIo<T, N> {
 impl<T: Read, const N: usize> BufRead for BufferedIo<T, N> {
     async fn fill_buf(&mut self) -> Result<&[u8], Self::Error> {
         if self.start == self.end {
+            // Both before the wait: PPP cancels it each time it sends, and a leftover `end`
+            // would hand out the old bytes again.
             self.start = 0;
+            self.end = 0;
             self.end = self.inner.read(&mut self.buf).await?;
         }
         Ok(&self.buf[self.start..self.end])
