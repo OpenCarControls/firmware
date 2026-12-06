@@ -413,7 +413,9 @@ mod hardware {
             }
 
             let mut socket = TcpSocket::new(*stack, &mut rx_buffer, &mut tx_buffer);
-            socket.set_timeout(Some(embassy_time::Duration::from_secs(30)));
+            // Longer than the MQTT ping interval (55 s): without a relay session the pings
+            // are the only traffic. TCP keepalives would cost more mobile data.
+            socket.set_timeout(Some(Duration::from_secs(90)));
 
             // Numeric addresses are returned as they are, without a query.
             let addr = match stack.dns_query(broker_host, DnsQueryType::A).await {
