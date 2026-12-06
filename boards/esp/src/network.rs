@@ -314,8 +314,19 @@ mod hardware {
                     last_ping = Instant::now();
                 }
 
-                let poll_result =
-                    embassy_time::with_timeout(Duration::from_millis(100), client.poll()).await;
+                // Only the wait for a packet to start may time out. poll_body isn't cancel-safe:
+                // it acknowledges a publication before returning it, so cancelling it there
+                // loses the message.
+                let poll_result = match embassy_time::with_timeout(
+                    Duration::from_millis(100),
+                    client.poll_header(),
+                )
+                .await
+                {
+                    Err(timeout) => Err(timeout),
+                    Ok(Ok(header)) => Ok(client.poll_body(header).await),
+                    Ok(Err(e)) => Ok(Err(e)),
+                };
 
                 match poll_result {
                     Err(_timeout) => continue,
