@@ -24,8 +24,8 @@ const OWNER: &[u8] = b"ble:\x01\x02\x03\x04\x05\x06";
 const SECOND: &[u8] = b"ble:\x0A\x0B\x0C\x0D\x0E\x0F";
 const OWNER_STATIC: [u8; 32] = [0x41; 32];
 const SECOND_STATIC: [u8; 32] = [0x42; 32];
-const LAN: ChannelLink = ChannelLink { connection: 1 };
-const RELAY: ChannelLink = ChannelLink { connection: 2 };
+const LAN: ChannelLink = ChannelLink::relay(1);
+const RELAY: ChannelLink = ChannelLink::relay(2);
 
 fn counting_random(buf: &mut [u8]) {
     static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
@@ -326,14 +326,23 @@ fn a_validated_phone_command_reaches_the_vehicle_stamped_and_authorized() {
 }
 
 #[test]
-fn advanced_commands_are_allowed_through_a_session() {
+fn advanced_commands_are_refused_through_a_session() {
     boot();
     let mut client = connect(OWNER_STATIC, RELAY);
     let mut msg = basic(OWNER);
     msg.payload = Some(Payload::AdvancedCommandBytes(vec![0x08, 0x02]));
     let (session, stamped) = message(client.send(&msg));
     embassy_futures::block_on(handle_secure_message(session, stamped));
-    assert!(ADVANCED_CMD_CHANNEL.try_receive().is_ok());
+    assert!(
+        ADVANCED_CMD_CHANNEL.try_receive().is_err(),
+        "advanced commands need Bluetooth"
+    );
+    let resp = secure_response(&client);
+    assert_eq!(resp.message_id, msg.message_id);
+    assert_eq!(
+        resp.status_code,
+        proto::CommandStatusCode::RejectedUnavailable as i32
+    );
 }
 
 #[test]
@@ -593,7 +602,7 @@ fn a_client_at_its_limit_replaces_its_idlest_session() {
     let mut second = connect_at(OWNER_STATIC, RELAY, 10);
     let other = connect_at(SECOND_STATIC, LAN, 20);
     assert_eq!(MAX_SESSIONS_PER_CLIENT, 2);
-    let mut third = connect_at(OWNER_STATIC, ChannelLink { connection: 3 }, 30);
+    let mut third = connect_at(OWNER_STATIC, ChannelLink::relay(3), 30);
     assert_eq!(first.send_at(&basic(OWNER), 31), unknown_session(&first));
     assert!(matches!(
         second.send_at(&basic(OWNER), 31),
@@ -612,10 +621,10 @@ fn a_full_table_replaces_the_idlest_session() {
     boot();
     assert_eq!(MAX_SESSIONS, 4);
     let mut clients = vec![
-        connect_at(OWNER_STATIC, ChannelLink { connection: 10 }, 0),
-        connect_at(SECOND_STATIC, ChannelLink { connection: 11 }, 1),
-        connect_at(OWNER_STATIC, ChannelLink { connection: 12 }, 2),
-        connect_at(SECOND_STATIC, ChannelLink { connection: 13 }, 3),
+        connect_at(OWNER_STATIC, ChannelLink::relay(10), 0),
+        connect_at(SECOND_STATIC, ChannelLink::relay(11), 1),
+        connect_at(OWNER_STATIC, ChannelLink::relay(12), 2),
+        connect_at(SECOND_STATIC, ChannelLink::relay(13), 3),
     ];
     // The first one is the idlest unless used: use it.
     assert!(matches!(
@@ -623,7 +632,7 @@ fn a_full_table_replaces_the_idlest_session() {
         FrameOutcome::Message(..)
     ));
     // The owner is at its limit: its idlest (connection 12) is replaced.
-    let _new = connect_at(OWNER_STATIC, ChannelLink { connection: 14 }, 5);
+    let _new = connect_at(OWNER_STATIC, ChannelLink::relay(14), 5);
     assert_eq!(
         clients[2].send_at(&basic(OWNER), 6),
         unknown_session(&clients[2])

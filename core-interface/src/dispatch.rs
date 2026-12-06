@@ -318,6 +318,26 @@ fn read_only_rejection(message_id: u64) -> Option<proto::DeviceToApp> {
     })
 }
 
+/// Advanced vehicle commands need Bluetooth: through the secure channel (the LAN, the
+/// relay) the client could be anywhere, so only basic commands are accepted there.
+fn needs_bluetooth_rejection(message_id: u64) -> proto::DeviceToApp {
+    proto::DeviceToApp {
+        timestamp_ms: embassy_time::Instant::now().as_millis(),
+        platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
+        payload: Some(proto::device_to_app::Payload::CommandResponse(
+            proto::CommandResponse {
+                message_id,
+                success: false,
+                error_message: String::from(
+                    "command rejected: advanced commands need a Bluetooth connection",
+                ),
+                response_data: None,
+                status_code: proto::CommandStatusCode::RejectedUnavailable as i32,
+            },
+        )),
+    }
+}
+
 /// Vehicle commands also need the sending phone to be validated for this car (see
 /// `phone_trust.rs`): a phone that only bonded during a pairing window can't act on the car.
 fn not_validated_rejection(message_id: u64) -> proto::DeviceToApp {
@@ -661,11 +681,13 @@ pub async fn process_mqtt_commands_task() {
 
 /// Processes a single `AppToDevice` that a secure channel session carried
 /// (`secure_channel.rs`), already stamped with its client's ID as `source_device_id`.
-/// Permissions follow the authenticated client, not the transport:
-/// - `basic_command_bytes` / `advanced_command_bytes` → the same checks as the same phone
-///   over BLE (read-only, validated for this car, controller lease), then
-///   `BASIC_CMD_CHANNEL` / `ADVANCED_CMD_CHANNEL` with the command's authorization. The
-///   response goes back through the session (`Transport::Secure`).
+/// Every transport that carries the channel is the remote tier: reaching the device over a
+/// network is no proof of being at the car.
+/// - `basic_command_bytes` → the same checks as the same phone over BLE (read-only,
+///   validated for this car, controller lease), then `BASIC_CMD_CHANNEL` with the
+///   command's authorization. The response goes back through the session
+///   (`Transport::Secure`).
+/// - `advanced_command_bytes` → refused with `REJECTED_UNAVAILABLE`: they need Bluetooth.
 /// - `system_command` → dropped: system commands need physical presence, so BLE only.
 /// - `heartbeat` → nothing (any frame already keeps the session alive).
 ///
@@ -690,9 +712,14 @@ pub async fn handle_secure_message(
     if is_duplicate_command(&msg.source_device_id, msg.message_id) {
         return;
     }
-    let bytes = match msg.payload {
-        Some(proto::app_to_device::Payload::BasicCommandBytes(bytes))
-        | Some(proto::app_to_device::Payload::AdvancedCommandBytes(bytes)) => bytes,
+    let bytes = match (kind, msg.payload) {
+        (VehicleCommand::Basic, Some(proto::app_to_device::Payload::BasicCommandBytes(bytes))) => {
+            bytes
+        }
+        (VehicleCommand::Advanced, _) => {
+            send_to(transport, needs_bluetooth_rejection(msg.message_id)).await;
+            return;
+        }
         _ => return,
     };
     dispatch_vehicle_command(transport, kind, msg.message_id, msg.source_device_id, bytes).await;

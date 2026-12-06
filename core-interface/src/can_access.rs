@@ -289,8 +289,8 @@ pub fn can_access_state() -> proto::CanAccessState {
 }
 
 /// A BLE state update carrying only the system state with [`can_access_state`], the
-/// connected phone's [`crate::phone_access_state`], the device's MQTT client ID and its
-/// identity for the secure channel (`identity.rs`).
+/// connected phone's [`crate::phone_access_state`], the device's MQTT client ID, its
+/// identity for the secure channel (`identity.rs`) and its LAN address (`lan.rs`).
 pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
@@ -302,6 +302,7 @@ pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
                     phone_access: crate::phone_trust::phone_access_state(timestamp_ms),
                     mqtt_client_id: crate::mqtt_client_id().map(Into::into),
                     device_identity: crate::identity::device_identity(),
+                    lan_address: crate::lan::lan_address(),
                     ..Default::default()
                 }),
                 vehicle_state: None,

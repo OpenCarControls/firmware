@@ -95,7 +95,9 @@ pub struct Builder;
 
 impl Builder {
     fn get_pc_hw(config: &Config) -> PcHardwareConfig {
-        config.hardware.get("pc")
+        config
+            .hardware
+            .get("pc")
             .expect("\u{274c} Missing [hardware.pc] section in config")
             .clone()
             .try_into()
@@ -105,7 +107,8 @@ impl Builder {
     fn execute_cargo_command(&self, cargo_cmd: &str, release: bool) {
         let mut cmd = Command::new("cargo");
         cmd.arg(cargo_cmd)
-           .arg("--manifest-path").arg(".app_build/Cargo.toml");
+            .arg("--manifest-path")
+            .arg(".app_build/Cargo.toml");
         if release {
             cmd.arg("--release");
         }
@@ -131,7 +134,9 @@ impl TargetBuilder for Builder {
             std::process::exit(1);
         }
         if cfg!(windows) {
-            println!("Warning: Running PC simulator on Windows. Native SocketCAN will not be available.");
+            println!(
+                "Warning: Running PC simulator on Windows. Native SocketCAN will not be available."
+            );
         }
     }
 
@@ -162,13 +167,16 @@ impl TargetBuilder for Builder {
         let vehicle_platform = &config.target.platform;
 
         let (platform_id, can_bus_count) = crate::load_platform_meta(vehicle_platform);
-        let (vehicle_crate_name, vehicle_crate_ident) = crate::load_vehicle_crate_info(vehicle_platform);
+        let (vehicle_crate_name, vehicle_crate_ident) =
+            crate::load_vehicle_crate_info(vehicle_platform);
 
         // Validate CAN bus count
         if pc_hw.can_buses.len() < can_bus_count {
             eprintln!(
                 "Vehicle '{}' requires {} CAN bus(es) but [hardware.pc] only defines {} [[hardware.pc.can_buses]] entries.",
-                vehicle_platform, can_bus_count, pc_hw.can_buses.len()
+                vehicle_platform,
+                can_bus_count,
+                pc_hw.can_buses.len()
             );
             exit(1);
         }
@@ -188,7 +196,9 @@ impl TargetBuilder for Builder {
 
         // Build .app_build/Cargo.toml
         let mut cargo_toml = String::new();
-        cargo_toml.push_str("[package]\nname = \"app-build\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n");
+        cargo_toml.push_str(
+            "[package]\nname = \"app-build\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n",
+        );
         cargo_toml.push_str("[dependencies]\n");
         cargo_toml.push_str("core-interface = { path = \"../core-interface\" }\n");
         cargo_toml.push_str("board-pc = { path = \"../boards/pc\" }\n");
@@ -198,8 +208,14 @@ impl TargetBuilder for Builder {
         ));
         let v = |name: &str| crate::ws_dep_version(&config.workspace_deps, name);
         cargo_toml.push_str(&format!("embassy-executor = {{ version = \"{}\", features = [\"platform-std\", \"executor-thread\"] }}\n", v("embassy-executor")));
-        cargo_toml.push_str(&format!("embassy-time = {{ version = \"{}\", features = [\"std\"] }}\n", v("embassy-time")));
-        cargo_toml.push_str(&format!("critical-section = {{ version = \"{}\", features = [\"std\"] }}\n", v("critical-section")));
+        cargo_toml.push_str(&format!(
+            "embassy-time = {{ version = \"{}\", features = [\"std\"] }}\n",
+            v("embassy-time")
+        ));
+        cargo_toml.push_str(&format!(
+            "critical-section = {{ version = \"{}\", features = [\"std\"] }}\n",
+            v("critical-section")
+        ));
         cargo_toml.push_str("env_logger = \"0.11\"\n");
         cargo_toml.push_str(&format!("log = \"{}\"\n", v("log")));
 
@@ -232,9 +248,7 @@ impl TargetBuilder for Builder {
         let paired_phones_file = escape_rust_string(&pc_hw.ble.paired_phones_file);
 
         if pc_hw.ble.max_bonded_phones == 0 || pc_hw.ble.http_port == 0 {
-            eprintln!(
-                "[hardware.pc.ble].max_bonded_phones and http_port must be > 0"
-            );
+            eprintln!("[hardware.pc.ble].max_bonded_phones and http_port must be > 0");
             exit(1);
         }
 
@@ -287,8 +301,7 @@ impl TargetBuilder for Builder {
              .spawn(board_pc::ble_http_task(BLE_HTTP_BIND, BLE_HTTP_PORT, BLE_DEVICE_NAME_BASE, BLE_PAIRING_WINDOW_S).unwrap());\n"
             .to_string();
 
-        let mqtt_driver_spawn =
-            "    core_interface::set_mqtt_client_id(MQTT_CLIENT_ID);\n\
+        let mqtt_driver_spawn = "    core_interface::set_mqtt_client_id(MQTT_CLIENT_ID);\n\
              \x20   spawner\n\
              .spawn(board_pc::mqtt_driver_task(\n\
              MQTT_BROKER_HOST,\n\
@@ -299,13 +312,29 @@ impl TargetBuilder for Builder {
              MQTT_USERNAME,\n\
              MQTT_PASSWORD,\n\
              MQTT_TLS,\n\
-             ).unwrap());\n".to_string();
+             ).unwrap());\n"
+            .to_string();
 
         let can_logger = &config.network.can_logger;
         let can_logger_spawn = if can_logger.enabled {
             format!(
                 "    spawner.spawn(board_pc::can_logger_task({}, {}).unwrap());\n",
                 can_logger.port, can_bus_count
+            )
+        } else {
+            String::new()
+        };
+
+        let lan = &config.network.lan;
+        if lan.port == Some(0) {
+            eprintln!("[network.lan].port must be > 0");
+            exit(1);
+        }
+        let lan_spawn = if lan.enabled {
+            format!(
+                "    spawner.spawn(board_pc::lan_task({port}, BLE_DEVICE_NAME_BASE, {mdns}).unwrap());\n",
+                port = lan.port_expr(),
+                mdns = lan.mdns,
             )
         } else {
             String::new()
@@ -322,15 +351,22 @@ impl TargetBuilder for Builder {
             .replace("{NETWORK_CONSTANTS}", &network_constants)
             .replace("{MQTT_DRIVER_SPAWN}", &mqtt_driver_spawn)
             .replace("{CAN_LOGGER_SPAWN}", &can_logger_spawn)
+            .replace("{LAN_SPAWN}", &lan_spawn)
             .replace("{BUILD_KIND_INIT}", &crate::build_kind_init(config));
 
         fs::create_dir_all(".app_build/src").expect("Failed to create .app_build/src");
-        fs::write(".app_build/Cargo.toml", cargo_toml).expect("Failed to write .app_build/Cargo.toml");
-        fs::write(".app_build/src/main.rs", main_rs).expect("Failed to write .app_build/src/main.rs");
+        fs::write(".app_build/Cargo.toml", cargo_toml)
+            .expect("Failed to write .app_build/Cargo.toml");
+        fs::write(".app_build/src/main.rs", main_rs)
+            .expect("Failed to write .app_build/src/main.rs");
     }
 
     fn compile(&self, _config: &Config, release: bool) {
-        let profile = if release { "release" } else { "debug (unoptimized)" };
+        let profile = if release {
+            "release"
+        } else {
+            "debug (unoptimized)"
+        };
         println!("Compiling the PC simulator ({profile})...");
         self.execute_cargo_command("build", release);
     }

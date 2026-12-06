@@ -16,6 +16,9 @@ log               = { workspace = true }
 # TLS for MQTT (mqtts://). ring instead of aws-lc-rs: it builds without cmake.
 rustls            = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
+# Announces LAN direct over mDNS (docs/lan.md).
+mdns-sd           = { version = "0.22", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 socketcan         = { version = "4.0.0", default-features = false }
 

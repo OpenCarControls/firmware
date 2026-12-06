@@ -4,8 +4,11 @@
 //!
 //! Transports stay dumb: they hand every frame they receive to [`process_secure_frame`]
 //! (or [`on_frame`] and the dispatcher) with the [`ChannelLink`] it came on, send back the
-//! reply it returns on that link, report a closed link with [`close_link`], and send what
-//! [`SECURE_TX_CHANNEL`] carries after sealing it with [`seal`]. All the crypto is here.
+//! reply it returns on that link, and report a closed link with [`close_link`]. Messages for
+//! a session go to its LAN connection's queue (`lan.rs`, which seals them), or to
+//! [`SECURE_TX_CHANNEL`] for the relay to seal with [`seal`] and send. All the crypto is
+//! here. Handshake inits are rate-limited ([`MAX_HANDSHAKE_INITS_PER_SECOND`]) before any
+//! X25519 work.
 //!
 //! A session is keyed by its session ID and its link. It is RAM-only, ends after
 //! [`SESSION_IDLE_TIMEOUT_MS`] idle, [`MAX_SESSION_MS`] or [`MAX_SESSION_MESSAGES`] frames,
@@ -41,12 +44,42 @@ pub const MAX_FRAME_BYTES: usize = TRANSPORT_HEADER_BYTES + MAX_PLAINTEXT_BYTES 
 /// Handshake inits whose ephemeral key the device remembers, to refuse a replay.
 const RECENT_EPHEMERALS: usize = 16;
 
+/// The transport carrying a [`ChannelLink`]'s frames, which decides where messages for
+/// its sessions go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A TCP connection on the LAN (`lan.rs`): `connection` is its slot, below
+    /// [`crate::LAN_MAX_CLIENTS`]. Its messages go to that slot's queue.
+    Lan,
+    /// The MQTT relay: its messages go to [`SECURE_TX_CHANNEL`].
+    Relay,
+}
+
 /// A transport connection carrying frames: a TCP connection on the LAN, the session with
 /// the broker for the relay. The transport picks the number and reports it closed with
 /// [`close_link`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelLink {
+    pub kind: LinkKind,
     pub connection: u32,
+}
+
+impl ChannelLink {
+    /// The LAN connection in `slot`.
+    pub const fn lan(slot: usize) -> Self {
+        Self {
+            kind: LinkKind::Lan,
+            connection: slot as u32,
+        }
+    }
+
+    /// A connection of the relay.
+    pub const fn relay(connection: u32) -> Self {
+        Self {
+            kind: LinkKind::Relay,
+            connection,
+        }
+    }
 }
 
 /// An open session, as routing knows it (`Transport::Secure`). Stale once the session
@@ -57,9 +90,10 @@ pub struct SessionHandle {
     generation: u32,
 }
 
-/// Messages for a session (command responses, for now), for the transport carrying it to
-/// [`seal`] and send. Never waited on: a message for a session whose transport doesn't
-/// drain it in time is dropped, like on a link that is down.
+/// Messages for a relay session (command responses, for now), for the relay to [`seal`]
+/// and send. LAN sessions have a queue per connection instead (`lan.rs`). Never waited on:
+/// a message for a session whose transport doesn't drain it in time is dropped, like on a
+/// link that is down.
 pub static SECURE_TX_CHANNEL: Channel<
     CriticalSectionRawMutex,
     (SessionHandle, proto::DeviceToApp),
@@ -139,6 +173,9 @@ struct Sessions {
     next_generation: u32,
     recent_ephemerals: [[u8; 32]; RECENT_EPHEMERALS],
     next_ephemeral: usize,
+    /// The second (uptime / 1000) of the handshake inits counted in `inits_this_second`.
+    inits_second: u64,
+    inits_this_second: u32,
 }
 
 static SESSIONS: Mutex<CriticalSectionRawMutex, RefCell<Sessions>> =
@@ -147,6 +184,8 @@ static SESSIONS: Mutex<CriticalSectionRawMutex, RefCell<Sessions>> =
         next_generation: 1,
         recent_ephemerals: [[0; 32]; RECENT_EPHEMERALS],
         next_ephemeral: 0,
+        inits_second: 0,
+        inits_this_second: 0,
     }));
 
 impl Sessions {
@@ -260,10 +299,32 @@ fn on_handshake_init(
     message1: &[u8],
     now_ms: u64,
 ) -> FrameOutcome {
+    // Before any X25519 work: anyone who can reach a transport can send inits.
+    if !take_handshake_budget(now_ms) {
+        return FrameOutcome::Drop;
+    }
     let Some(ephemeral) = fresh_ephemeral() else {
         return FrameOutcome::Drop;
     };
     on_handshake_init_with(link, session_id, message1, now_ms, ephemeral)
+}
+
+/// Counts a handshake init against [`MAX_HANDSHAKE_INITS_PER_SECOND`]: whether it may be
+/// processed. Over the limit it is dropped unanswered, like one for an unknown key.
+fn take_handshake_budget(now_ms: u64) -> bool {
+    let second = now_ms / 1_000;
+    SESSIONS.lock(|sessions| {
+        let mut sessions = sessions.borrow_mut();
+        if sessions.inits_second != second {
+            sessions.inits_second = second;
+            sessions.inits_this_second = 0;
+        }
+        if sessions.inits_this_second >= MAX_HANDSHAKE_INITS_PER_SECOND {
+            return false;
+        }
+        sessions.inits_this_second += 1;
+        true
+    })
 }
 
 /// A new ephemeral key from the board's random source.
@@ -446,6 +507,41 @@ pub fn expire_secure_sessions(now_ms: u64) {
     SESSIONS.lock(|sessions| sessions.borrow_mut().prune(now_ms));
 }
 
+/// Whether `link` carries a session that is still open.
+pub fn has_open_session(link: ChannelLink, now_ms: u64) -> bool {
+    newest_session(link, now_ms).is_some()
+}
+
+/// The open session on `link` made last, and its client's ID: where a transport sends
+/// what isn't an answer (state updates). A client that handshakes again on the same link
+/// moves to its new session, and the old one idles out.
+pub fn newest_session(link: ChannelLink, now_ms: u64) -> Option<(SessionHandle, Vec<u8>)> {
+    SESSIONS.lock(|sessions| {
+        let sessions = sessions.borrow();
+        sessions
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+            .filter(|(_, s)| s.link == link && !s.expired(now_ms) && s.key_still_enrolled())
+            .max_by_key(|(_, s)| (s.created_ms, s.generation))
+            .map(|(i, s)| {
+                (
+                    SessionHandle {
+                        slot: i as u8,
+                        generation: s.generation,
+                    },
+                    s.client_id.clone(),
+                )
+            })
+    })
+}
+
+/// The link carrying `session`, while it is open.
+fn session_link(session: SessionHandle) -> Option<ChannelLink> {
+    SESSIONS.lock(|sessions| sessions.borrow_mut().get(session).map(|s| s.link))
+}
+
 /// Whether `session` is still open, for routing.
 pub fn is_session_open(session: SessionHandle) -> bool {
     let now_ms = embassy_time::Instant::now().as_millis();
@@ -476,10 +572,20 @@ pub async fn process_secure_frame(link: ChannelLink, frame: &[u8]) -> Option<Vec
     }
 }
 
-/// Queues `msg` for `session` on [`SECURE_TX_CHANNEL`] without waiting. Dropped if the
-/// session ended or the queue is full.
+/// Queues `msg` for `session` without waiting: on its LAN connection's queue, or on
+/// [`SECURE_TX_CHANNEL`] for the relay. Dropped if the session ended or the queue is full.
 pub(crate) fn try_queue(session: SessionHandle, msg: proto::DeviceToApp) -> bool {
-    is_session_open(session) && SECURE_TX_CHANNEL.try_send((session, msg)).is_ok()
+    if !is_session_open(session) {
+        return false;
+    }
+    match session_link(session) {
+        Some(ChannelLink {
+            kind: LinkKind::Lan,
+            connection,
+        }) => crate::lan::try_queue(connection as usize, session, msg),
+        Some(_) => SECURE_TX_CHANNEL.try_send((session, msg)).is_ok(),
+        None => false,
+    }
 }
 
 /// Handles a handshake init with a given device ephemeral key, for the test vectors. For
@@ -511,6 +617,8 @@ pub fn reset_secure_channel_for_tests() {
         sessions.slots = [const { None }; MAX_SESSIONS];
         sessions.recent_ephemerals = [[0; 32]; RECENT_EPHEMERALS];
         sessions.next_ephemeral = 0;
+        sessions.inits_second = 0;
+        sessions.inits_this_second = 0;
     });
     while SECURE_TX_CHANNEL.try_receive().is_ok() {}
 }

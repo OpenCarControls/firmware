@@ -264,6 +264,8 @@ pub async fn publish_single_state(payload: VehicleStatePayload, timestamp_ms: u6
     let ble_msg = ble_state_update(timestamp_ms, pid, payload);
     LATEST_BLE_STATE.lock(|latest| *latest.borrow_mut() = Some(ble_msg.clone()));
     BLE_STATE_TX.signal(ble_msg);
+    // LAN: the same full state, sealed for each connection's session (`lan.rs`).
+    crate::lan::notify_state();
 
     // MQTT: basic only (advanced is BLE-exclusive), throttled when no client is active.
     let now_secs = (timestamp_ms / 1000) as u32;
