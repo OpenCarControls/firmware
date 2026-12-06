@@ -471,10 +471,7 @@ mod hardware {
             let (uplink, on_fallback) = pick_uplink(stack, fallback).await;
             let preferred = on_fallback.then_some(stack);
             if fallback.is_some() {
-                log::info!(
-                    "MQTT: using {}",
-                    if on_fallback { "LTE" } else { "WiFi" }
-                );
+                log::info!("MQTT: using {}", if on_fallback { "LTE" } else { "WiFi" });
             }
 
             let mut socket = TcpSocket::new(*uplink, &mut rx_buffer, &mut tx_buffer);
