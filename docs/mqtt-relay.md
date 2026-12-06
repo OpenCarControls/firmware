@@ -13,7 +13,7 @@ The broker connection is the board's `mqtt_driver_task` (PC and ESP); everything
 *   **Identity.** The device connects with its device key ID as the MQTT client ID (`relay_client_id`) and subscribes to `opencar/{device_key_id}/d/+` (`relay_subscribe_filter`). Both come from the device identity made at first boot, so there is nothing to configure per device, and the app learns the key ID over BLE. Without an identity the driver waits.
 *   **Inbound.** Each message on a device topic goes to `relay_receive_frame` with its topic. The topic's last level is the client's key ID; the secure channel drops a handshake whose key doesn't have it, and the reply goes to that client's topic, `opencar/{device_key_id}/c/{client_key_id}`. Messages on any other topic are ignored. The frame is dispatched like one from the LAN: a validated phone's basic commands reach the vehicle, advanced ones are refused with `REJECTED_UNAVAILABLE`, system commands are dropped.
 *   **Outbound.** The driver publishes whatever `relay_try_next_frame` gives it, before each poll: command responses (`SECURE_TX_CHANNEL`), then a system state when due (the session's command availability and the LAN address: when the session starts, when either changes, and every 30 s), then the basic vehicle state, throttled per session: at most once a second while the session had an inbound frame (the app's 15 s heartbeat) within 35 s, otherwise every 30 s. Only each client's newest session gets state. With no session nothing is published. Frames go out at QoS 1, never retained; frames the client can't take yet (four publications already waiting for their PUBACK), handshake replies included, wait in order for the next round (up to 8 replies).
-*   **Broker sessions.** `relay_connect` starts a broker session once the broker accepted the subscription (if it refuses, because of its ACL, the driver says so in the log and tries again a minute later); `relay_disconnect` ends it, and every channel session it carried with it. A client's next frame then gets an unknown session frame on its topic and it handshakes again.
+*   **Broker sessions.** `relay_connect` starts a broker session once the broker accepted the subscription (if it refuses, the driver says so in the log and tries again a minute later); `relay_disconnect` ends it, and every channel session it carried with it. A client's next frame then gets an unknown session frame on its topic and it handshakes again.
 
 ## Configuration
 
@@ -116,6 +116,8 @@ use_identity_as_username true
 allow_anonymous false
 acl_file /etc/mosquitto/acl
 ```
+
+**When the ACL is wrong**, the device connects and logs `MQTT: relay ready`, but the app says the device isn't answering. Mosquitto accepts a subscription its `acl_file` doesn't allow and then delivers nothing, so the device can't notice a missing `read` rule. A missing `write` rule shows in its log as a rejected publication.
 
 To watch the relay from a computer (you only see ciphertext):
 
