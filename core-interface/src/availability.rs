@@ -94,8 +94,10 @@ pub fn ble_command_availability_at(now_ms: u64) -> Option<proto::CommandAvailabi
     Some(availability)
 }
 
-/// What a secure channel session of `client_id` is told at `now_ms`: like BLE, with every
-/// command unavailable while that client isn't a phone validated for this car.
+/// What a secure channel session of `client_id` is told at `now_ms`: the basic commands
+/// like BLE, with every one unavailable while that client isn't a phone validated for this
+/// car, and the advanced commands always unavailable (they need Bluetooth: the channel is
+/// the remote tier).
 pub fn client_command_availability_at(
     client_id: &[u8],
     now_ms: u64,
@@ -103,6 +105,11 @@ pub fn client_command_availability_at(
     let mut availability = command_availability_at(now_ms)?;
     if !crate::phone_trust::is_phone_validated(client_id) {
         hold_back(&mut availability);
+    }
+    for state in availability.advanced.values_mut() {
+        if *state != State::Unsupported as i32 {
+            *state = State::Unavailable as i32;
+        }
     }
     Some(availability)
 }

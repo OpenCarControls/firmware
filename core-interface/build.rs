@@ -341,6 +341,11 @@ fn generate_lan_constants() -> Result<()> {
     let tcp_port = int(lan, "lan", "tcp_port");
     let max_clients = int(lan, "lan", "max_clients");
     let version = int(lan, "lan", "protocol_version");
+    let system_repeat = int(lan, "lan", "system_state_repeat_ms");
+    assert!(
+        system_repeat > 0,
+        "transport.toml lan.system_state_repeat_ms out of range"
+    );
     let udp_port = int(udp, "lan.udp_discovery", "port");
     let max_replies = int(udp, "lan.udp_discovery", "max_replies_per_second");
     assert!(
@@ -378,6 +383,8 @@ fn generate_lan_constants() -> Result<()> {
              pub const LAN_TCP_PORT: u16 = {tcp_port};\n\
              /// LAN connections the device accepts at once.\n\
              pub const LAN_MAX_CLIENTS: usize = {max_clients};\n\
+             /// A LAN session gets a system state at least this often (ms), even unchanged.\n\
+             pub const LAN_SYSTEM_STATE_REPEAT_MS: u64 = {system_repeat};\n\
              /// Version of the discovery formats (mDNS `v`, the probe's version byte).\n\
              pub const LAN_PROTOCOL_VERSION: u8 = {version};\n\
              /// DNS-SD service type the device announces.\n\

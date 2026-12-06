@@ -8,10 +8,11 @@
 //! so or the peer leaves ([`lan_close`]). All the crypto, and what each session is sent,
 //! is here:
 //! - command responses for a session, queued per connection (never waited on);
-//! - the full vehicle state, like BLE (the newest one, overwritten while unsent);
+//! - the basic vehicle state only, like MQTT (the newest one, overwritten while unsent): the
+//!   LAN is the remote tier, being on the network is no proof of being at the car;
 //! - a system state with the session's client's command availability and the device's
 //!   LAN address, when the session starts, when either changes, and every
-//!   [`crate::COMMAND_AVAILABILITY_REPEAT_MS`].
+//!   [`LAN_SYSTEM_STATE_REPEAT_MS`] (the app's receive timeout relies on it).
 //!
 //! It also answers the UDP discovery probe ([`lan_discovery_reply`]) and keeps the address
 //! the board reports ([`set_lan_address`]) for `SystemState.lan_address`.
@@ -97,6 +98,12 @@ static LAN_ADDRESS: Mutex<CriticalSectionRawMutex, RefCell<Option<String>>> =
 fn is_current(conn: LanConnection) -> bool {
     conn.slot < LAN_MAX_CLIENTS
         && SLOTS.lock(|slots| slots.borrow()[conn.slot].generation == conn.generation)
+}
+
+/// Whether `conn` still holds its slot: `false` once it was closed or taken back for a new
+/// connection. For the board's logs; [`lan_should_close`] is what decides.
+pub fn lan_is_open(conn: LanConnection) -> bool {
+    is_current(conn)
 }
 
 /// Ends whatever the slot held: its sessions, its queue, and the board's handle to it.
@@ -258,6 +265,16 @@ fn system_state_for(client_id: &[u8], now_ms: u64) -> Option<proto::SystemState>
     (state.command_availability.is_some() || state.lan_address.is_some()).then_some(state)
 }
 
+/// `msg` without its advanced state: the LAN gets the basic state only, like MQTT.
+fn basic_only(mut msg: proto::DeviceToApp) -> proto::DeviceToApp {
+    if let Some(proto::device_to_app::Payload::StateUpdate(update)) = &mut msg.payload
+        && let Some(vehicle) = &mut update.vehicle_state
+    {
+        vehicle.advanced_state_bytes.clear();
+    }
+    msg
+}
+
 fn system_update(timestamp_ms: u64, state: proto::SystemState) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
@@ -273,7 +290,7 @@ fn system_update(timestamp_ms: u64, state: proto::SystemState) -> proto::DeviceT
 
 /// The system state frame for `session` on `conn`, if one is due: when the session is
 /// new or something asked for it, when it changed, and every
-/// [`crate::COMMAND_AVAILABILITY_REPEAT_MS`] while it doesn't.
+/// [`LAN_SYSTEM_STATE_REPEAT_MS`] while it doesn't.
 fn next_system_frame(
     conn: LanConnection,
     session: SessionHandle,
@@ -290,8 +307,8 @@ fn next_system_frame(
         Some((sent_to, sent, sent_at)) => (Some(*sent_to), Some(sent), *sent_at),
         None => (None, None, 0),
     };
-    let repeat = sent_to != Some(session)
-        || now_ms.saturating_sub(sent_at) >= crate::availability::COMMAND_AVAILABILITY_REPEAT_MS;
+    let repeat =
+        sent_to != Some(session) || now_ms.saturating_sub(sent_at) >= LAN_SYSTEM_STATE_REPEAT_MS;
     if !(forced || check || repeat) {
         return None;
     }
@@ -331,7 +348,7 @@ pub fn lan_try_next_frame(conn: LanConnection, now_ms: u64) -> Option<Vec<u8>> {
     let state_due =
         SLOTS.lock(|slots| core::mem::take(&mut slots.borrow_mut()[conn.slot].state_due));
     if state_due {
-        let msg = crate::routing::latest_ble_state()?;
+        let msg = basic_only(crate::routing::latest_ble_state()?);
         return crate::secure_channel::seal(session, &msg, now_ms).map(|(_, frame)| frame);
     }
     None
@@ -429,6 +446,23 @@ pub fn lan_mdns_txt() -> Option<[(&'static str, String); 2]> {
             alloc::format!("{LAN_PROTOCOL_VERSION}"),
         ),
     ])
+}
+
+/// The mDNS instance label every board announces for a device named `name` (its BLE name):
+/// the name and the key ID's first four characters, so two devices with the same name stay
+/// apart, with dots made dashes and cut to one DNS label (63 bytes). `None` without an
+/// identity.
+pub fn lan_mdns_instance_name(name: &str) -> Option<String> {
+    let key_id = crate::identity::device_identity()?.key_id;
+    let short_id: String = key_id.chars().take(4).collect();
+    let mut label: String = alloc::format!("{name}-{short_id}")
+        .chars()
+        .map(|c| if c == '.' { '-' } else { c })
+        .collect();
+    while label.len() > 63 {
+        label.pop();
+    }
+    Some(label)
 }
 
 /// Frees every slot, forgets the address and the discovery rate. For tests only.

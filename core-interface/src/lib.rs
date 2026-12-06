@@ -181,9 +181,10 @@ pub use secure_channel::{
 pub use lan::{
     LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE, LAN_MDNS_TXT_DEVICE_ID,
     LAN_MDNS_TXT_VERSION, LAN_PROBE_BYTES, LAN_PROBE_MAGIC, LAN_PROTOCOL_VERSION, LAN_REPLY_BYTES,
-    LAN_REPLY_MAGIC, LAN_TCP_PORT, LAN_UDP_DISCOVERY_PORT, LanConnection, lan_accept, lan_address,
-    lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_txt, lan_next_frame,
-    lan_receive_frame, lan_should_close, lan_try_next_frame, reset_lan_for_tests, set_lan_address,
+    LAN_REPLY_MAGIC, LAN_SYSTEM_STATE_REPEAT_MS, LAN_TCP_PORT, LAN_UDP_DISCOVERY_PORT,
+    LanConnection, lan_accept, lan_address, lan_close, lan_discovery_reply, lan_frame_length_ok,
+    lan_is_open, lan_mdns_instance_name, lan_mdns_txt, lan_next_frame, lan_receive_frame,
+    lan_should_close, lan_try_next_frame, reset_lan_for_tests, set_lan_address,
 };
 
 // Pairing registry

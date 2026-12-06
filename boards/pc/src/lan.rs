@@ -82,18 +82,23 @@ impl Mdns {
         if let Some(fullname) = self.registered.take() {
             let _ = daemon.unregister(&fullname);
         }
-        let (Some(ip), Some(txt)) = (ip, core_interface::lan_mdns_txt()) else {
+        let (Some(ip), Some(txt), Some(instance)) = (
+            ip,
+            core_interface::lan_mdns_txt(),
+            core_interface::lan_mdns_instance_name(name),
+        ) else {
             return;
         };
         let service = format!("{}.local.", core_interface::LAN_MDNS_SERVICE);
         let host = format!("opencar-{}.local.", txt[0].1);
-        let info = mdns_sd::ServiceInfo::new(&service, name, &host, IpAddr::V4(ip), port, &txt[..]);
+        let info =
+            mdns_sd::ServiceInfo::new(&service, &instance, &host, IpAddr::V4(ip), port, &txt[..]);
         match info.and_then(|info| {
             let fullname = info.get_fullname().to_string();
             daemon.register(info).map(|()| fullname)
         }) {
             Ok(fullname) => {
-                log::info!("LAN: announced over mDNS as '{name}' ({service})");
+                log::info!("LAN: announced over mDNS as '{instance}' ({service})");
                 self.registered = Some(fullname);
             }
             Err(e) => log::warn!("LAN: mDNS announcement failed: {e}"),

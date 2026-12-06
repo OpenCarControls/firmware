@@ -326,14 +326,23 @@ fn a_validated_phone_command_reaches_the_vehicle_stamped_and_authorized() {
 }
 
 #[test]
-fn advanced_commands_are_allowed_through_a_session() {
+fn advanced_commands_are_refused_through_a_session() {
     boot();
     let mut client = connect(OWNER_STATIC, RELAY);
     let mut msg = basic(OWNER);
     msg.payload = Some(Payload::AdvancedCommandBytes(vec![0x08, 0x02]));
     let (session, stamped) = message(client.send(&msg));
     embassy_futures::block_on(handle_secure_message(session, stamped));
-    assert!(ADVANCED_CMD_CHANNEL.try_receive().is_ok());
+    assert!(
+        ADVANCED_CMD_CHANNEL.try_receive().is_err(),
+        "advanced commands need Bluetooth"
+    );
+    let resp = secure_response(&client);
+    assert_eq!(resp.message_id, msg.message_id);
+    assert_eq!(
+        resp.status_code,
+        proto::CommandStatusCode::RejectedUnavailable as i32
+    );
 }
 
 #[test]
