@@ -18,6 +18,9 @@ mod lan;
 mod modem;
 mod network;
 pub mod status_leds;
+// Only the `hardware` code uses it; host builds compile it for its tests.
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+mod uplink;
 
 // `const` helpers the generated `main.rs` uses to check the vehicle's CAN filters.
 pub use can::{MCP2515_HW_FILTERS, bus_filter_count};

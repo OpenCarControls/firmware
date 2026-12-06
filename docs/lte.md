@@ -50,7 +50,7 @@ The modem's UART is `UART1`. `board-esp` keeps the control lines (`ControlPin`) 
 
 With `[network.wifi]` and `[network.lte]` both enabled, the board joins both: WiFi at home, LTE on the road.
 
-*   The MQTT relay prefers WiFi. It connects over WiFi when WiFi is up, over LTE otherwise, and moves to LTE as soon as WiFi drops. On LTE it moves back to WiFi once WiFi has stayed up for 20 seconds, so a car at the edge of the WiFi's range doesn't bounce between the two. Each move is a new broker connection: the app's sessions end and it handshakes again (see [MQTT relay](mqtt-relay.md)).
+*   The MQTT relay prefers WiFi, as long as the broker can be reached through it. It moves to LTE when WiFi drops, or when the broker doesn't answer over WiFi within 10 seconds (no internet, a login page, a DNS that gives another address). On LTE, once WiFi has stayed up for 20 seconds, so a car at the edge of the WiFi's range doesn't bounce between the two, it checks that the broker answers over WiFi and only then leaves LTE. After a failure it tries WiFi again 1 minute later, then 2, 4, 8 and every 15 minutes, starting over when WiFi drops (`boards/esp/src/uplink.rs`). Each move is a new broker connection: the app's sessions end and it handshakes again (see [MQTT relay](mqtt-relay.md)).
 *   LAN direct and the SavvyCAN logger run on WiFi only, as in a WiFi build.
 *   The modem stays online while the relay uses WiFi, so the fallback is immediate. That costs the SIM's idle data (a few PPP and DNS packets) and the modem's power.
 
