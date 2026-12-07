@@ -21,7 +21,6 @@ pub use secure_keys::{client_keys_store_task, restore_secure_keys};
 
 pub fn start(spawner: &embassy_executor::Spawner) {
     spawner.spawn(core_interface::process_ble_commands_task().unwrap());
-    spawner.spawn(core_interface::process_mqtt_commands_task().unwrap());
     spawner.spawn(core_interface::route_responses_task().unwrap());
     spawner.spawn(core_interface::publish_state_task().unwrap());
     spawner.spawn(core_interface::publish_can_access_task().unwrap());

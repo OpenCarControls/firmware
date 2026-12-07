@@ -3,12 +3,11 @@ use alloc::vec::Vec;
 use portable_atomic::Ordering;
 
 use crate::channels::{
-    ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, BLE_RX_CHANNEL, MQTT_RX_CHANNEL,
-    SYSTEM_COMMAND_CHANNEL,
+    ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, BLE_RX_CHANNEL, SYSTEM_COMMAND_CHANNEL,
 };
 use crate::dedupe::is_duplicate_command;
 use crate::proto;
-use crate::routing::{send_to, try_send_to};
+use crate::routing::send_to;
 use crate::types::{InboundCommand, Transport};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -579,7 +578,7 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
             )
             .await;
         }
-        // Heartbeat is an MQTT-only concept — silently ignored on BLE.
+        // Heartbeats are for the relay's throttle: nothing to do over BLE.
         Some(proto::app_to_device::Payload::Heartbeat(_)) => {}
         None => {}
     }
@@ -590,90 +589,6 @@ pub async fn process_ble_commands_task() {
     let receiver = BLE_RX_CHANNEL.receiver();
     loop {
         handle_ble_message(receiver.receive().await).await;
-    }
-}
-
-// ── MQTT Dispatcher ───────────────────────────────────────────────────────────
-
-/// Whether commands arriving over MQTT are authenticated. They are not: anyone
-/// with the broker credentials (which ship in the app) could publish one, or
-/// replay a captured one. Until they are (contracts#8, firmware#16), basic
-/// commands from MQTT are rejected. Remove the gate together with this flag.
-pub(crate) const MQTT_COMMANDS_AUTHENTICATED: bool = false;
-
-/// Answers a rejected MQTT command. `try_send`: the MQTT driver must never be
-/// stalled by a full queue, and the app can retry or notice the missing reply.
-fn send_mqtt_unauthenticated_response(message_id: u64) {
-    try_send_to(
-        Transport::Mqtt,
-        proto::DeviceToApp {
-            timestamp_ms: embassy_time::Instant::now().as_millis(),
-            platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
-            payload: Some(proto::device_to_app::Payload::CommandResponse(
-                proto::CommandResponse {
-                    message_id,
-                    success: false,
-                    error_message: String::from(
-                        "command rejected: commands over MQTT are not authenticated yet, use BLE",
-                    ),
-                    response_data: None,
-                    status_code: proto::CommandStatusCode::Failed as i32,
-                },
-            )),
-        },
-    );
-}
-
-/// Processes a single `AppToDevice` message arriving from the MQTT driver.
-/// Validates `platform_id` and routes `basic_command_bytes` →
-/// `BASIC_CMD_CHANNEL` (Transport::Mqtt) once MQTT commands are authenticated;
-/// until then they are answered with a failed `CommandResponse` instead.
-/// `SystemCommand` and `advanced_command_bytes` are silently dropped — both
-/// are restricted to BLE only. That includes the CAN read-write approval and the dev
-/// lock: MQTT can never approve or unlock read-write mode.
-/// `heartbeat` carries no payload and is not routed; its presence alone resets
-/// the MQTT activity window so state updates continue at full rate.
-/// A basic command whose `message_id` was seen recently from MQTT (a QoS 1
-/// redelivery) is dropped without an answer; see `dedupe.rs`.
-pub async fn handle_mqtt_message(msg: proto::AppToDevice) {
-    if msg.platform_id != crate::PLATFORM_ID.load(Ordering::Relaxed) {
-        return;
-    }
-    // Any valid inbound MQTT message (command or app heartbeat) keeps the
-    // activity window alive so state updates flow at full rate.
-    crate::routing::record_mqtt_activity((embassy_time::Instant::now().as_millis() / 1000) as u32);
-    if let Some(proto::app_to_device::Payload::BasicCommandBytes(bytes)) = msg.payload {
-        // No verified source over MQTT yet, so the key is the message ID alone.
-        if is_duplicate_command(&[], msg.message_id) {
-            return;
-        }
-        if !MQTT_COMMANDS_AUTHENTICATED {
-            send_mqtt_unauthenticated_response(msg.message_id);
-            return;
-        }
-        if let Some(rejection) = read_only_rejection(msg.message_id) {
-            try_send_to(Transport::Mqtt, rejection);
-            return;
-        }
-        BASIC_CMD_CHANNEL
-            .sender()
-            .send(InboundCommand {
-                message_id: msg.message_id,
-                transport: Transport::Mqtt,
-                source_device_id: Vec::new(),
-                bytes,
-                // MQTT has no phone identity, so it can never send a command's frames.
-                authorization: None,
-            })
-            .await;
-    }
-}
-
-#[embassy_executor::task]
-pub async fn process_mqtt_commands_task() {
-    let receiver = MQTT_RX_CHANNEL.receiver();
-    loop {
-        handle_mqtt_message(receiver.receive().await).await;
     }
 }
 

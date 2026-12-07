@@ -6,25 +6,22 @@
 //! direct (`lan.rs`) runs on the WiFi stack.
 //!
 //! `mqtt_driver_task` connects to the MQTT broker over TCP on whichever stack it is
-//! given (with TLS through MbedTLS for `mqtts://`, see `docs/mqtt-tls.md`), subscribes
-//! to the command topic, and bridges the `MQTT_RX_CHANNEL` / `MQTT_TX_CHANNEL` channel
-//! pair. It reconnects from scratch on any session failure.
+//! given (with TLS through MbedTLS for `mqtts://`, see `docs/mqtt-relay.md`), subscribes
+//! to the device's relay topics, and moves secure channel frames between the broker and
+//! `core_interface`'s relay. It reconnects from scratch on any session failure.
 
 #[cfg(feature = "hardware")]
 mod hardware {
+    use alloc::collections::VecDeque;
     use alloc::string::String;
-    use alloc::vec::Vec;
 
-    use core_interface::{
-        MQTT_RX_CHANNEL, MQTT_STATE_TX, MQTT_TX_CHANNEL, MqttTls, Transport, proto,
-    };
+    use core_interface::MqttTls;
     use embassy_net::{Runner, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket};
     use esp_radio::wifi::sta::StationConfig;
     use esp_radio::wifi::{
         Config as WifiModeConfig, ControllerConfig as WifiControllerConfig,
         Interface as WifiInterface, WifiController,
     };
-    use prost::Message as _;
     use rust_mqtt::{
         Bytes,
         buffer::AllocBuffer,
@@ -32,7 +29,8 @@ mod hardware {
         client::MqttError,
         client::event::Event,
         client::options::{
-            ConnectOptions, PublicationOptions, SubscriptionOptions, TopicReference,
+            ConnectOptions, DisconnectOptions, PublicationOptions, SubscriptionOptions,
+            TopicReference,
         },
         types::{MqttBinary, MqttString, TopicFilter, TopicName},
     };
@@ -217,21 +215,31 @@ mod hardware {
         }
     }
 
-    /// Inner MQTT session logic. Authenticates, subscribes, then loops until an
-    /// error occurs. Returns `Err(())` on any protocol or IO fault so the caller
-    /// can reconnect.
+    /// How many frames wait for the broker to acknowledge earlier ones. A stalled uplink
+    /// fills it; what doesn't fit is dropped and the client handshakes again.
+    const MAX_PENDING_FRAMES: usize = 8;
+
+    /// One session with the broker for the relay (docs/mqtt-relay.md in the contracts):
+    /// connects with the device's client ID, subscribes to its device topics, then moves
+    /// secure channel frames both ways until an error, at which point it returns
+    /// `Err(())` so the caller reconnects. Nothing but frames is sent or accepted.
     async fn run_mqtt_session<N: embedded_io_async::Read + embedded_io_async::Write>(
         network: N,
-        client_id: &'static str,
-        cmd_topic: &'static str,
-        data_topic: &'static str,
         username: &'static str,
         password: &'static str,
     ) -> Result<(), ()> {
         use embassy_time::{Duration, Instant};
 
+        let (Some(client_id), Some(filter)) = (
+            core_interface::relay_client_id(),
+            core_interface::relay_subscribe_filter(),
+        ) else {
+            log::warn!("MQTT: no device identity yet");
+            return Err(());
+        };
+
         let mut buffer = AllocBuffer;
-        let mut client = Client::<_, _, 1, 1, 1, 0>::new(&mut buffer);
+        let mut client = Client::<_, _, 1, 4, 4, 0>::new(&mut buffer);
 
         let mut connect_opts = ConnectOptions::new().clean_start();
         if !username.is_empty() {
@@ -244,94 +252,192 @@ mod hardware {
             .connect(
                 network,
                 &connect_opts,
-                Some(MqttString::from_str_unchecked(client_id)),
+                Some(MqttString::from_str_unchecked(&client_id)),
             )
             .await
             .map_err(|e| {
                 log::warn!("MQTT: connect failed: {:?}", e);
             })?;
 
-        log::info!("MQTT: connected, subscribing to '{}'", cmd_topic);
+        log::info!(
+            "MQTT: connected as '{}', subscribing to '{}'",
+            client_id,
+            filter
+        );
 
-        let filter = TopicFilter::new_unchecked(MqttString::from_str_unchecked(cmd_topic));
+        let topic_filter = TopicFilter::new_unchecked(MqttString::from_str_unchecked(&filter));
         client
-            .subscribe(filter, SubscriptionOptions::new())
+            .subscribe(topic_filter, SubscriptionOptions::new().at_least_once())
             .await
             .map_err(|e| {
                 log::warn!("MQTT: subscribe failed: {:?}", e);
             })?;
 
-        log::info!("MQTT: ready");
-        core_interface::set_link_up(Transport::Mqtt, true);
+        // The broker may refuse the subscription (its ACL) and keep the connection open.
+        // A cancelled poll is fine here: the session ends.
+        let subscribed = embassy_time::with_timeout(Duration::from_secs(15), async {
+            loop {
+                match client.poll().await {
+                    Ok(Event::Suback(suback)) => return Ok(suback.reason_code),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await;
+        match subscribed {
+            Ok(Ok(reason)) if reason.is_success() => {}
+            Ok(Ok(reason)) => {
+                log::warn!(
+                    "MQTT: the broker refused the subscription to '{}' ({:?}): check its ACL; retrying in 60s",
+                    filter,
+                    reason
+                );
+                let _ = client.disconnect(&DisconnectOptions::new()).await;
+                // Retrying can't help until the broker's settings change: save mobile data.
+                // The caller waits 5 s more.
+                embassy_time::Timer::after(Duration::from_secs(55)).await;
+                return Err(());
+            }
+            Ok(Err(e)) => {
+                log::warn!("MQTT: subscribe failed: {:?}", e);
+                return Err(());
+            }
+            Err(_timeout) => {
+                log::warn!("MQTT: the broker didn't answer the subscription");
+                return Err(());
+            }
+        }
 
-        let keepalive = Duration::from_secs(55);
-        let mut last_ping = Instant::now();
-        let data_topic_name = TopicName::new_unchecked(MqttString::from_str_unchecked(data_topic));
+        let Some(relay) = core_interface::relay_connect() else {
+            return Err(());
+        };
+        log::info!("MQTT: relay ready");
 
-        loop {
-            // Responses and system state first, then the newest vehicle state.
-            while let Some(msg) = MQTT_TX_CHANNEL
-                .try_receive()
-                .ok()
-                .or_else(|| MQTT_STATE_TX.try_take())
-            {
-                let mut buf = Vec::<u8>::new();
-                if msg.encode(&mut buf).is_ok() {
-                    let t = data_topic_name.as_borrowed();
-                    let pub_opts = PublicationOptions::new(TopicReference::Name(t));
-                    client
-                        .publish(&pub_opts, Bytes::Borrowed(buf.as_slice()))
+        let result = async {
+            let keepalive = Duration::from_secs(55);
+            let mut last_ping = Instant::now();
+            // Frames the client couldn't take yet (too many publications waiting for their
+            // PUBACK), oldest first: sent once the broker acknowledges one.
+            let mut pending: VecDeque<core_interface::RelayFrame> = VecDeque::new();
+            let mut rejection_logged = false;
+            loop {
+                // Publish what is ready before polling inbound: responses and system
+                // state first, then the vehicle state, as the relay decides.
+                loop {
+                    let Some(frame) = pending.pop_front().or_else(|| {
+                        core_interface::relay_try_next_frame(relay, Instant::now().as_millis())
+                    }) else {
+                        break;
+                    };
+                    let topic =
+                        TopicName::new_unchecked(MqttString::from_str_unchecked(&frame.topic));
+                    let pub_opts =
+                        PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                    match client
+                        .publish(&pub_opts, Bytes::Borrowed(frame.frame.as_slice()))
                         .await
-                        .map_err(|e| {
+                    {
+                        Ok(_) => {}
+                        Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
+                            pending.push_front(frame);
+                            break;
+                        }
+                        Err(e) => {
                             log::warn!("MQTT: publish failed: {:?}", e);
-                        })?;
-                }
-            }
-
-            if last_ping.elapsed() >= keepalive {
-                client.ping().await.map_err(|e| {
-                    log::warn!("MQTT: ping failed: {:?}", e);
-                })?;
-                last_ping = Instant::now();
-            }
-
-            let poll_result =
-                embassy_time::with_timeout(Duration::from_millis(100), client.poll()).await;
-
-            match poll_result {
-                Err(_timeout) => continue,
-                Ok(Err(e)) => {
-                    log::warn!("MQTT: poll error: {:?}", e);
-                    // abort() panics if the broker sent a clean DISCONNECT
-                    // (e.g. SessionTakenOver) because the network is still in
-                    // Ok state. Only call it for IO/protocol errors.
-                    if !matches!(e, MqttError::Disconnect { .. }) {
-                        client.abort().await;
-                    }
-                    return Err(());
-                }
-                Ok(Ok(Event::Publish(p))) => {
-                    if p.topic.as_ref().as_str() == cmd_topic {
-                        let payload = p.message.as_bytes();
-                        if let Ok(msg) = proto::AppToDevice::decode(payload) {
-                            // Use try_send to avoid blocking here. If we blocked on
-                            // MQTT_RX_CHANNEL.send().await while downstream tasks are
-                            // simultaneously blocked on BASIC_CMD_CHANNEL and
-                            // CMD_RESP_CHANNEL, route_responses_task would be stuck
-                            // trying to send to MQTT_TX_CHANNEL — which we can't drain
-                            // because we're blocked. That forms a deadlock cycle.
-                            // Dropping one inbound command under back-pressure is safe;
-                            // the app can retry. What we must never do is stall the
-                            // outbound drain loop.
-                            if MQTT_RX_CHANNEL.try_send(msg).is_err() {
-                                log::warn!("MQTT: RX channel full, dropping inbound command");
-                            }
+                            return Err(());
                         }
                     }
                 }
-                Ok(Ok(_)) => {}
+
+                if last_ping.elapsed() >= keepalive {
+                    client.ping().await.map_err(|e| {
+                        log::warn!("MQTT: ping failed: {:?}", e);
+                    })?;
+                    last_ping = Instant::now();
+                }
+
+                // Only the wait for a packet to start may time out. poll_body isn't cancel-safe:
+                // it acknowledges a publication before returning it, so cancelling it there
+                // loses the message.
+                let poll_result = match embassy_time::with_timeout(
+                    Duration::from_millis(100),
+                    client.poll_header(),
+                )
+                .await
+                {
+                    Err(timeout) => Err(timeout),
+                    Ok(Ok(header)) => Ok(client.poll_body(header).await),
+                    Ok(Err(e)) => Ok(Err(e)),
+                };
+
+                match poll_result {
+                    Err(_timeout) => continue,
+                    Ok(Err(e)) => {
+                        log::warn!("MQTT: poll error: {:?}", e);
+                        // abort() panics if the broker sent a clean DISCONNECT
+                        // (e.g. SessionTakenOver) because the network is still in
+                        // Ok state. Only call it for IO/protocol errors.
+                        if !matches!(e, MqttError::Disconnect { .. }) {
+                            client.abort().await;
+                        }
+                        return Err(());
+                    }
+                    Ok(Ok(Event::Publish(p))) => {
+                        // Never blocks on a downstream queue: the dispatcher answers
+                        // through the session's queue with try_send (see
+                        // docs/architecture.md).
+                        let topic = String::from(p.topic.as_ref().as_str());
+                        let payload = p.message.as_bytes().to_vec();
+                        drop(p);
+                        let reply =
+                            core_interface::relay_receive_frame(relay, &topic, &payload).await;
+                        if let Some(reply) = reply {
+                            let name = TopicName::new_unchecked(MqttString::from_str_unchecked(
+                                &reply.topic,
+                            ));
+                            let pub_opts =
+                                PublicationOptions::new(TopicReference::Name(name)).at_least_once();
+                            match client
+                                .publish(&pub_opts, Bytes::Borrowed(reply.frame.as_slice()))
+                                .await
+                            {
+                                Ok(_) => {}
+                                // Sent before anything newer, so a handshake response still
+                                // comes before its session's first frames.
+                                Err(MqttError::SendQuotaExceeded | MqttError::SessionBuffer) => {
+                                    if pending.len() < MAX_PENDING_FRAMES {
+                                        pending.push_back(reply);
+                                    } else {
+                                        log::warn!(
+                                            "MQTT: too many publications in flight, reply dropped"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!("MQTT: publish failed: {:?}", e);
+                                    return Err(());
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(Event::PublishRejected(rejected))) => {
+                        // Once per session: it would repeat for every frame.
+                        if !rejection_logged {
+                            rejection_logged = true;
+                            log::warn!(
+                                "MQTT: the broker rejected a publication ({:?}): check that its ACL lets the device write to its client topics",
+                                rejected.reason_code
+                            );
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                }
             }
         }
+        .await;
+        core_interface::relay_disconnect(relay);
+        result
     }
 
     /// Public MQTT driver task. Waits for the network, resolves the broker, opens a TCP connection to the
@@ -341,9 +447,6 @@ mod hardware {
         stack: &'static NetStack,
         broker_host: &'static str,
         broker_port: u16,
-        client_id: &'static str,
-        cmd_topic: &'static str,
-        data_topic: &'static str,
         username: &'static str,
         password: &'static str,
         tls: Option<MqttTls>,
@@ -379,7 +482,9 @@ mod hardware {
             }
 
             let mut socket = TcpSocket::new(*stack, &mut rx_buffer, &mut tx_buffer);
-            socket.set_timeout(Some(embassy_time::Duration::from_secs(30)));
+            // Longer than the MQTT ping interval (55 s): without a relay session the pings
+            // are the only traffic. TCP keepalives would cost more mobile data.
+            socket.set_timeout(Some(Duration::from_secs(90)));
 
             // Numeric addresses are returned as they are, without a query.
             let addr = match stack.dns_query(broker_host, DnsQueryType::A).await {
@@ -400,15 +505,10 @@ mod hardware {
             }
 
             #[cfg(not(feature = "mqtt-tls"))]
-            let result =
-                run_mqtt_session(socket, client_id, cmd_topic, data_topic, username, password)
-                    .await;
+            let result = run_mqtt_session(socket, username, password).await;
             #[cfg(feature = "mqtt-tls")]
             let result = match &tls {
-                None => {
-                    run_mqtt_session(socket, client_id, cmd_topic, data_topic, username, password)
-                        .await
-                }
+                None => run_mqtt_session(socket, username, password).await,
                 Some(setup) => {
                     match mbedtls_rs::Session::new(
                         setup.tls.reference(),
@@ -433,10 +533,7 @@ mod hardware {
                                     "MQTT: TLS established, {} B heap free",
                                     esp_alloc::HEAP.free()
                                 );
-                                run_mqtt_session(
-                                    session, client_id, cmd_topic, data_topic, username, password,
-                                )
-                                .await
+                                run_mqtt_session(session, username, password).await
                             }
                         },
                     }
@@ -445,8 +542,6 @@ mod hardware {
             if result.is_err() {
                 log::info!("MQTT: session ended, reconnecting in 5s");
             }
-            // Drops what was queued for this session instead of sending it on the next.
-            core_interface::set_link_up(Transport::Mqtt, false);
             Timer::after(Duration::from_secs(5)).await;
         }
     }
