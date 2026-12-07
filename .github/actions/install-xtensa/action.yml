@@ -13,7 +13,35 @@ inputs:
 runs:
   using: composite
   steps:
+    # Pin the toolchain to the latest esp-rs/rust-build release, so the cache key
+    # changes when a new one comes out. If the lookup fails, install uncached.
+    - name: Resolve the Xtensa toolchain version
+      id: version
+      shell: bash
+      run: |
+        set -uo pipefail
+        TAG=$(curl --fail --silent --show-error --retry 3 --retry-all-errors \
+            -H "Authorization: Bearer ${GITHUB_TOKEN:-}" \
+            https://api.github.com/repos/esp-rs/rust-build/releases/latest | jq -r .tag_name) || TAG=""
+        [ "$TAG" = null ] && TAG=""
+        echo "Latest rust-build release: ${TAG:-unknown}"
+        echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+    # The toolchain directory holds rustc, its LLVM libraries and the Xtensa GCC;
+    # the export file points PATH and LIBCLANG_PATH into it. Restoring both saves
+    # the 1.5-minute download and unpack.
+    - name: Cache the Xtensa toolchain
+      id: cache
+      if: steps.version.outputs.version != ''
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.rustup/toolchains/esp
+          ~/exports
+        key: xtensa-${{ runner.os }}-${{ steps.version.outputs.version }}-${{ inputs.buildtargets }}
+
     - name: Install espup
+      if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -36,14 +64,19 @@ runs:
         chmod +x "$HOME/.cargo/bin/espup"
 
     - name: Install the Xtensa toolchain
+      if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        TOOLCHAIN_VERSION: ${{ steps.version.outputs.version }}
       run: |
-        # No `-u`: the export file espup writes isn't ours to vouch for.
         set -eo pipefail
+        # The resolved version when there is one, so the cache holds what its key says.
+        VERSION_ARGS=()
+        [ -n "$TOOLCHAIN_VERSION" ] && VERSION_ARGS=(--toolchain-version "$TOOLCHAIN_VERSION")
         # espup downloads the toolchain from GitHub too; retry it the same way.
         for attempt in 1 2 3; do
           if "$HOME/.cargo/bin/espup" install --targets "${{ inputs.buildtargets }}" \
-              --export-file "$HOME/exports"; then
+              "${VERSION_ARGS[@]}" --export-file "$HOME/exports"; then
             break
           fi
           if [ "$attempt" = 3 ]; then
@@ -52,6 +85,12 @@ runs:
           echo "espup install failed (attempt $attempt of 3), retrying in 30 seconds" >&2
           sleep 30
         done
+
+    - name: Add the Xtensa toolchain to the environment
+      shell: bash
+      run: |
+        # No `-u`: the export file espup writes isn't ours to vouch for.
+        set -eo pipefail
         source "$HOME/exports"
         echo "$PATH" >> "$GITHUB_PATH"
         echo "LIBCLANG_PATH=${LIBCLANG_PATH:-}" >> "$GITHUB_ENV"
