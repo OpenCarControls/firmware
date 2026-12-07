@@ -86,8 +86,9 @@ enabled = true
 ssid = "YourSSID"
 password = "YourPassword"
 
-# LTE uplink instead of WiFi (one uplink per build: set [network.wifi].enabled = false).
-# Needs a board with a modem, e.g. hardware_profile = "lilygo-t-sim7670g-s3". See docs/lte.md.
+# LTE uplink, alone ([network.wifi].enabled = false) or with WiFi: the relay then prefers
+# WiFi and falls back to LTE. Needs a board with a modem, e.g.
+# hardware_profile = "lilygo-t-sim7670g-s3". See docs/lte.md.
 # [network.lte]
 # enabled = true
 # apn = "your.carrier.apn"

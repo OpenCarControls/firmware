@@ -1,6 +1,6 @@
 # LTE uplink
 
-An ESP board with a cellular modem can reach the MQTT broker over LTE instead of WiFi. The modem is a plain data pipe: the firmware brings it online with AT commands, then runs PPP over the same UART and hands the link to `embassy-net`. Everything above the network stack (the MQTT driver, DNS, TLS) works the same over LTE as over WiFi.
+An ESP board with a cellular modem can reach the MQTT broker over LTE, instead of WiFi or as a fallback for it. The modem is a plain data pipe: the firmware brings it online with AT commands, then runs PPP over the same UART and hands the link to `embassy-net`. Everything above the network stack (the MQTT driver, DNS, TLS) works the same over LTE as over WiFi.
 
 Related docs: [Architecture](architecture.md) · [Hardware setup](hardware-setup.md)
 
@@ -26,7 +26,7 @@ ring_pin = 3             # optional, reserved for wake-up (not used yet)
 
 # config.toml: the SIM
 [network.wifi]
-enabled = false          # one uplink per build
+enabled = false          # or true to join WiFi too (see "WiFi and LTE together")
 
 [network.lte]
 enabled = true
@@ -38,13 +38,23 @@ apn = "your.carrier.apn"
 
 xtask checks the combination before building:
 
-*   A build has one uplink: WiFi and LTE can't both be enabled.
+*   WiFi and LTE can both be enabled (see "WiFi and LTE together").
 *   `[network.lte]` needs a `[hardware.esp.modem]`; unknown keys in that section are errors, so a typo in a pin name doesn't go unnoticed.
 *   The APN must be printable ASCII without `"` (it is quoted in an AT command), and the SIM PIN 4 to 8 digits.
-*   The SavvyCAN logger needs WiFi: on a carrier network nothing can connect to the device.
+*   The SavvyCAN logger needs WiFi: on a carrier network nothing can connect to the device. With both enabled it runs on WiFi.
 *   The PC board refuses `[network.lte]`: on Linux the OS brings the modem up (ModemManager, NetworkManager) and the firmware uses it like any other network.
 
 The modem's UART is `UART1`. `board-esp` keeps the control lines (`ControlPin`) with their active level, because boards often put a transistor on PWRKEY or RESET, which inverts them.
+
+## WiFi and LTE together
+
+With `[network.wifi]` and `[network.lte]` both enabled, the board joins both: WiFi at home, LTE on the road.
+
+*   The MQTT relay prefers WiFi, as long as the broker can be reached through it. It moves to LTE when WiFi drops, or when the broker doesn't answer over WiFi within 10 seconds (no internet, a login page, a DNS that gives another address). On LTE, once WiFi has stayed up for 20 seconds, so a car at the edge of the WiFi's range doesn't bounce between the two, it checks that the broker answers over WiFi and only then leaves LTE. After a failure it tries WiFi again 1 minute later, then 2, 4, 8 and every 15 minutes, starting over when WiFi drops (`boards/esp/src/uplink.rs`). Each move is a new broker connection: the app's sessions end and it handshakes again (see [MQTT relay](mqtt-relay.md)).
+*   LAN direct and the SavvyCAN logger run on WiFi only, as in a WiFi build.
+*   The modem stays online while the relay uses WiFi, so the fallback is immediate. That costs the SIM's idle data (a few PPP and DNS packets) and the modem's power.
+
+`mqtt_driver_task` takes the WiFi stack and the LTE stack as its fallback (`boards/esp/src/network.rs`).
 
 ## Supported boards and modems
 
@@ -67,7 +77,7 @@ The LilyGO profile has no CAN bus: the board has no transceiver, so wire one to 
 
 Any failure goes back to 1 after a pause. Two failures stop the task until the next boot, because retrying can't help: a SIM locked with its PUK, and a SIM PIN the SIM refused. A wrong PIN is entered once per boot at most: three wrong PINs lock the SIM, so fix `sim_pin` before rebooting the device again.
 
-**Receiving.** The UART's hardware FIFO holds 128 bytes, about 11 ms at 115200 baud, and the boards have no RTS/CTS to make the modem wait. Neither layer reads all the time: PPP doesn't read while it writes a packet (a full one takes about 130 ms), and the AT layer only reads during a command. So the UART is split, and `modem_rx_task` moves every received byte into a 4 KB buffer (`MODEM_RX`) as it arrives, woken at half the FIFO. A FIFO overflow or a full buffer is logged; PPP drops the damaged frame and TCP resends it.
+**Receiving.** The UART's hardware FIFO holds 128 bytes, about 11 ms at 115200 baud, and the boards have no RTS/CTS to make the modem wait. Neither layer reads all the time: PPP doesn't read while it writes a packet (a full one takes about 130 ms), and the AT layer only reads during a command. So the UART is split, and `modem_rx_task` moves every received byte into a 4 KB buffer (`MODEM_RX`) as it arrives, woken at half the FIFO. A FIFO overflow or a full buffer is logged; `ppp_frames.rs` drops the damaged frame before PPP sees it (`ppproto` 0.2.1 would reject the following ones too, until its 2 KB buffer is full) and TCP resends it.
 
 The AT layer (`at.rs`: reply parsing and the commands sent; `channel.rs`: the line reader on top of a buffered UART) is generic over the serial port and host-tested against a scripted modem. Reads keep their state in the channel rather than in the future, so a command dropped on a timeout loses no bytes, and input nobody read is discarded before each command so a late reply can't answer the next one.
 

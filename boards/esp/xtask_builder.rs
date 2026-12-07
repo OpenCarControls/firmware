@@ -152,12 +152,24 @@ fn parse_level(field: &str, level: &str) -> Result<bool, String> {
     }
 }
 
-/// The network the MQTT driver runs on. One per build for now (see docs/lte.md).
+/// The networks a build joins (see docs/lte.md). With both, the relay prefers WiFi and
+/// falls back to LTE, and LAN direct and the CAN logger run on WiFi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Uplink {
     None,
     Wifi,
     Lte,
+    Both,
+}
+
+impl Uplink {
+    fn has_wifi(self) -> bool {
+        matches!(self, Uplink::Wifi | Uplink::Both)
+    }
+
+    fn has_lte(self) -> bool {
+        matches!(self, Uplink::Lte | Uplink::Both)
+    }
 }
 
 fn select_uplink(
@@ -167,21 +179,17 @@ fn select_uplink(
     can_logger_enabled: bool,
 ) -> Result<Uplink, String> {
     let uplink = match (wifi_enabled, lte_enabled) {
-        (true, true) => {
-            return Err("[network.wifi] and [network.lte] are both enabled; a build has one \
-                        uplink for now. Set [network.wifi].enabled = false to use LTE."
-                .into());
-        }
+        (true, true) => Uplink::Both,
         (true, false) => Uplink::Wifi,
         (false, true) => Uplink::Lte,
         (false, false) => Uplink::None,
     };
-    if uplink == Uplink::Lte && !has_modem {
+    if uplink.has_lte() && !has_modem {
         return Err("[network.lte].enabled = true needs a modem: this board has no \
                     [hardware.esp.modem] (use a hardware profile with one, or add it)."
             .into());
     }
-    if can_logger_enabled && uplink != Uplink::Wifi {
+    if can_logger_enabled && !uplink.has_wifi() {
         return Err("[network.can_logger].enabled = true needs [network.wifi].enabled = true: \
                     SavvyCAN connects to the device, which a carrier network doesn't allow."
             .into());
@@ -189,9 +197,27 @@ fn select_uplink(
     Ok(uplink)
 }
 
-/// Whether LAN direct is built in: asked for, on a WiFi uplink.
-fn lan_on_uplink(lan_enabled: bool, wifi_uplink: bool) -> bool {
-    lan_enabled && wifi_uplink
+/// Whether LAN direct is built in: asked for, on a build that joins WiFi.
+fn lan_on_uplink(lan_enabled: bool, wifi_enabled: bool) -> bool {
+    lan_enabled && wifi_enabled
+}
+
+/// The generated `main.rs` code that spawns the MQTT relay driver: on `net_stack`, with
+/// `lte_stack` as the fallback when the build joins both networks.
+fn mqtt_driver_spawn_code(uplink: Uplink) -> String {
+    let fallback = if uplink == Uplink::Both { "Some(lte_stack)" } else { "None" };
+    format!(
+        "    spawner\n\
+         \x20       .spawn(board_esp::mqtt_driver_task(\n\
+         \x20           net_stack,\n\
+         \x20           {fallback},\n\
+         \x20           MQTT_BROKER_HOST,\n\
+         \x20           MQTT_BROKER_PORT,\n\
+         \x20           MQTT_USERNAME,\n\
+         \x20           MQTT_PASSWORD,\n\
+         \x20           MQTT_TLS,\n\
+         \x20       ).unwrap());\n"
+    )
 }
 
 /// Checks `[network.lte]` with the rules the firmware applies to what it sends the modem.
@@ -212,8 +238,8 @@ fn check_lte_settings(lte: &crate::LteConfig) -> Result<(), String> {
 }
 
 /// The generated `main.rs` code that opens the modem's UART and starts the LTE stack
-/// as `net_stack`.
-fn lte_init_code(modem: &EspModemConfig) -> Result<String, String> {
+/// as the variable `stack_var`.
+fn lte_init_code(modem: &EspModemConfig, stack_var: &str) -> Result<String, String> {
     let kind = modem_kind_ident(&modem.kind)?;
     let pin = |field: &str, pin: Option<u8>, active_high: bool| match pin {
         Some(p) => format!(
@@ -222,7 +248,7 @@ fn lte_init_code(modem: &EspModemConfig) -> Result<String, String> {
         None => format!("        {field}: None,\n"),
     };
     let mut code = String::new();
-    code.push_str("    let net_stack = board_esp::init_lte(\n        &spawner,\n");
+    code.push_str(&format!("    let {stack_var} = board_esp::init_lte(\n        &spawner,\n"));
     code.push_str(&format!(
         "        board_esp::new_modem_uart(peripherals.UART1, peripherals.GPIO{}, peripherals.GPIO{}, {}),\n",
         modem.uart_tx_pin, modem.uart_rx_pin, modem.baudrate
@@ -542,11 +568,8 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str("[dependencies]\n");
         cargo_toml.push_str("core-interface = { path = \"../core-interface\" }\n");
         let mqtt_security = crate::checked_mqtt_security(config);
-        // LAN direct needs the WiFi stack: `select_uplink` below rejects WiFi with LTE.
-        let lan_enabled = lan_on_uplink(
-            config.network.lan.enabled,
-            config.network.wifi.enabled && !config.network.lte.enabled,
-        );
+        // LAN direct runs on the WiFi stack, also in a build that joins LTE too.
+        let lan_enabled = lan_on_uplink(config.network.lan.enabled, config.network.wifi.enabled);
         let mut board_features = vec!["\"hardware\""];
         if matches!(mqtt_security, crate::MqttSecurity::Tls { .. }) {
             board_features.push("\"mqtt-tls\"");
@@ -616,12 +639,12 @@ impl TargetBuilder for Builder {
             eprintln!("\u{274c} {e}");
             exit(1);
         });
-        let wifi_enabled = uplink == Uplink::Wifi;
+        let wifi_enabled = uplink.has_wifi();
         if config.network.lan.enabled && !lan_enabled {
             println!(
                 "\u{26a0}\u{fe0f}  [network.lan].enabled is ignored: LAN direct needs \
-                 [network.wifi].enabled = true (a build has one uplink, and a carrier network \
-                 doesn't let the phone reach the device)."
+                 [network.wifi].enabled = true (a carrier network doesn't let the phone reach \
+                 the device)."
             );
         }
         let wifi_ssid = if wifi_enabled {
@@ -666,29 +689,29 @@ impl TargetBuilder for Builder {
             },
         );
 
-        let uplink_constants = match uplink {
-            Uplink::Wifi => format!(
+        let mut uplink_constants = String::new();
+        if uplink.has_wifi() {
+            uplink_constants.push_str(&format!(
                 "const WIFI_SSID: &str = \"{}\";\nconst WIFI_PASSWORD: &str = \"{}\";\n",
                 wifi_ssid, wifi_password
-            ),
-            Uplink::Lte => {
-                check_lte_settings(lte).unwrap_or_else(|e| {
-                    eprintln!("\u{274c} {e}");
-                    exit(1);
-                });
-                format!(
-                    "const LTE_APN: &str = \"{}\";\n\
-                     const LTE_USERNAME: &str = \"{}\";\n\
-                     const LTE_PASSWORD: &str = \"{}\";\n\
-                     const LTE_SIM_PIN: &str = \"{}\";\n",
-                    escape_rust_string(lte.apn.as_deref().unwrap_or("")),
-                    escape_rust_string(&lte.username),
-                    escape_rust_string(&lte.password),
-                    escape_rust_string(&lte.sim_pin),
-                )
-            }
-            Uplink::None => String::new(),
-        };
+            ));
+        }
+        if uplink.has_lte() {
+            check_lte_settings(lte).unwrap_or_else(|e| {
+                eprintln!("\u{274c} {e}");
+                exit(1);
+            });
+            uplink_constants.push_str(&format!(
+                "const LTE_APN: &str = \"{}\";\n\
+                 const LTE_USERNAME: &str = \"{}\";\n\
+                 const LTE_PASSWORD: &str = \"{}\";\n\
+                 const LTE_SIM_PIN: &str = \"{}\";\n",
+                escape_rust_string(lte.apn.as_deref().unwrap_or("")),
+                escape_rust_string(&lte.username),
+                escape_rust_string(&lte.password),
+                escape_rust_string(&lte.sim_pin),
+            ));
+        }
 
         let network_constants = if uplink != Uplink::None {
             format!(
@@ -709,24 +732,27 @@ impl TargetBuilder for Builder {
             ble_constants
         };
 
-        let network_hardware_init = match uplink {
-            Uplink::Wifi => concat!(
+        // `net_stack` is the preferred uplink: WiFi when the build joins it (LAN direct
+        // and the CAN logger run there), else LTE. With both, LTE is `lte_stack`.
+        let mut network_hardware_init = String::new();
+        if uplink.has_wifi() {
+            network_hardware_init.push_str(concat!(
                 "    let net_stack = board_esp::init_wifi(\n",
                 "        &spawner,\n",
                 "        peripherals.WIFI,\n",
                 "        WIFI_SSID,\n",
                 "        WIFI_PASSWORD,\n",
                 "    );\n",
-            ).to_string(),
-            Uplink::Lte => {
-                let modem = esp_hw.modem.as_ref().expect("select_uplink checked the modem");
-                lte_init_code(modem).unwrap_or_else(|e| {
-                    eprintln!("\u{274c} {e}");
-                    exit(1);
-                })
-            }
-            Uplink::None => String::new(),
-        };
+            ));
+        }
+        if uplink.has_lte() {
+            let modem = esp_hw.modem.as_ref().expect("select_uplink checked the modem");
+            let stack_var = if uplink == Uplink::Both { "lte_stack" } else { "net_stack" };
+            network_hardware_init.push_str(&lte_init_code(modem, stack_var).unwrap_or_else(|e| {
+                eprintln!("\u{274c} {e}");
+                exit(1);
+            }));
+        }
 
         let ble_driver_spawn = concat!(
             "    spawner\n",
@@ -739,23 +765,13 @@ impl TargetBuilder for Builder {
         ).to_string();
 
         let mqtt_driver_spawn = if uplink != Uplink::None {
-            concat!(
-                "    spawner\n",
-                "        .spawn(board_esp::mqtt_driver_task(\n",
-                "            net_stack,\n",
-                "            MQTT_BROKER_HOST,\n",
-                "            MQTT_BROKER_PORT,\n",
-                "            MQTT_USERNAME,\n",
-                "            MQTT_PASSWORD,\n",
-                "            MQTT_TLS,\n",
-                "        ).unwrap());\n",
-            ).to_string()
+            mqtt_driver_spawn_code(uplink)
         } else {
             "    // No uplink (WiFi and LTE disabled): MQTT driver not spawned.\n".to_string()
         };
 
         let can_logger = &config.network.can_logger;
-        // `select_uplink` only allows the logger on WiFi.
+        // `select_uplink` only allows the logger with WiFi, which is `net_stack`.
         let can_logger_spawn = if can_logger.enabled {
             format!(
                 "    spawner\n\
@@ -779,12 +795,24 @@ impl TargetBuilder for Builder {
         };
 
         let is_dual_core = esp_hw.mcu == "esp32" || esp_hw.mcu == "esp32s3";
-        let heap_size = if is_dual_core { "160 * 1024" } else { "83 * 1024" };
+        // A build that joins WiFi and LTE has both network stacks in static RAM, which
+        // takes ~48 KB from the shared stack/heap SRAM on the dual-core chips. On the
+        // ESP32-S3 part of the heap is in the bootloader's RAM (below), which leaves enough
+        // for the main stack: with TLS and LAN direct 12 KB was left, and it overflowed.
+        let both_on_s3 = esp_hw.mcu == "esp32s3" && uplink == Uplink::Both;
+        let heap_size = match (is_dual_core, uplink == Uplink::Both) {
+            _ if both_on_s3 => "88 * 1024",
+            (true, false) => "160 * 1024",
+            (true, true) => "104 * 1024",
+            (false, _) => "83 * 1024",
+        };
         // RAM used by the 2nd-stage bootloader is free once the app runs. On the RISC-V
         // chips it is a separate ~64 KB region, so use it as extra heap for the WiFi/BLE
         // stacks instead of taking more from the shared stack/heap SRAM.
         let reclaimed_heap = if mcu_to_target_arch(&esp_hw.mcu).starts_with("riscv") {
             "    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);\n"
+        } else if both_on_s3 {
+            "    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 72 * 1024);\n"
         } else {
             ""
         };
@@ -1118,11 +1146,21 @@ mod lte_tests {
     }
 
     #[test]
-    fn one_uplink_per_build() {
+    fn uplinks_from_the_config() {
         assert_eq!(select_uplink(true, false, false, false), Ok(Uplink::Wifi));
         assert_eq!(select_uplink(false, true, true, false), Ok(Uplink::Lte));
         assert_eq!(select_uplink(false, false, true, false), Ok(Uplink::None));
-        assert!(select_uplink(true, true, true, false).is_err());
+        assert_eq!(select_uplink(true, true, true, false), Ok(Uplink::Both));
+        assert!(select_uplink(true, true, false, false).is_err());
+    }
+
+    #[test]
+    fn relay_prefers_wifi_and_falls_back_to_lte() {
+        let both = mqtt_driver_spawn_code(Uplink::Both);
+        assert!(both.contains("            net_stack,\n            Some(lte_stack),\n"));
+        for single in [Uplink::Wifi, Uplink::Lte] {
+            assert!(mqtt_driver_spawn_code(single).contains("            net_stack,\n            None,\n"));
+        }
     }
 
     #[test]
@@ -1140,6 +1178,7 @@ mod lte_tests {
     #[test]
     fn can_logger_needs_wifi() {
         assert_eq!(select_uplink(true, false, false, true), Ok(Uplink::Wifi));
+        assert_eq!(select_uplink(true, true, true, true), Ok(Uplink::Both));
         assert!(select_uplink(false, true, true, true).is_err());
         assert!(select_uplink(false, false, false, true).is_err());
     }
@@ -1178,8 +1217,9 @@ mod lte_tests {
         let code = lte_init_code(&modem(
             "kind = \"sim7670g\"\nuart_tx_pin = 11\nuart_rx_pin = 10\n\
              pwrkey_pin = 18\nreset_pin = 17\ndtr_pin = 9",
-        ))
+        ), "lte_stack")
         .unwrap();
+        assert!(code.starts_with("    let lte_stack = board_esp::init_lte("));
         assert!(code.contains("new_modem_uart(peripherals.UART1, peripherals.GPIO11, peripherals.GPIO10, 115200)"));
         assert!(code.contains("power_enable: None,"));
         assert!(code.contains("pwrkey: Some(board_esp::ControlPin::new(peripherals.GPIO18, true)),"));
@@ -1190,10 +1230,10 @@ mod lte_tests {
 
     #[test]
     fn unknown_modem_and_bad_levels_are_rejected() {
-        assert!(lte_init_code(&modem("kind = \"bg96\"\nuart_tx_pin = 1\nuart_rx_pin = 2")).is_err());
+        assert!(lte_init_code(&modem("kind = \"bg96\"\nuart_tx_pin = 1\nuart_rx_pin = 2"), "net_stack").is_err());
         assert!(lte_init_code(&modem(
             "kind = \"sim7670g\"\nuart_tx_pin = 1\nuart_rx_pin = 2\npwrkey_pin = 3\npwrkey_level = \"up\""
-        ))
+        ), "net_stack")
         .is_err());
     }
 
@@ -1209,6 +1249,6 @@ mod lte_tests {
         .unwrap();
         let esp: EspConfig = profile["hardware"]["esp"].clone().try_into().unwrap();
         assert_eq!(esp.mcu, "esp32s3");
-        assert!(lte_init_code(esp.modem.as_ref().unwrap()).is_ok());
+        assert!(lte_init_code(esp.modem.as_ref().unwrap(), "net_stack").is_ok());
     }
 }

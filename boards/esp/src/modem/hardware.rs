@@ -26,6 +26,7 @@ use static_cell::StaticCell;
 use super::at::{self, Final, Registration, SimState};
 use super::channel::AtChannel;
 use super::kind::{ModemKind, ModemTimings};
+use super::ppp_frames::PppFrames;
 use crate::network::{NET_RESOURCES_SOCKETS, NetStack};
 use crate::status_leds;
 
@@ -316,7 +317,7 @@ async fn lte_task(
             password: settings.password.as_bytes(),
         };
         LAST_RX_S.store(now_s(), Ordering::Relaxed);
-        let session = ppp.run(at.data_mode(), config, |ipv4| {
+        let session = ppp.run(PppFrames::new(at.data_mode()), config, |ipv4| {
             let Some(address) = ipv4.address else {
                 log::warn!("LTE: PPP up without an address");
                 return;

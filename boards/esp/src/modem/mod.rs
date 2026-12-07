@@ -8,6 +8,7 @@
 pub mod at;
 pub mod channel;
 mod kind;
+pub mod ppp_frames;
 
 pub use kind::ModemKind;
 
