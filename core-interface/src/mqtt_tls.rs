@@ -1,9 +1,8 @@
 //! The TLS settings of the MQTT connection, shared by the boards' MQTT drivers.
 //!
-//! Today xtask compiles them into the image from `[network.mqtt]` (see
-//! `docs/mqtt-relay.md`). The setup wizard will later write them to the device over
-//! BLE; the drivers only see this type, so where the bytes come from can change
-//! without touching them.
+//! xtask compiles them into the image from `[network.mqtt]` for the built-in broker (see
+//! `docs/mqtt-relay.md`), and `set_builtin_mqtt_broker` turns them into the broker
+//! settings (`mqtt_broker.rs`), which a phone can replace over BLE.
 
 /// TLS for the MQTT connection: the broker is verified against `ca_pem`, and with
 /// `client` set the device also presents its own certificate (mTLS).

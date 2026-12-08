@@ -13,9 +13,13 @@
 //! It also holds the count of short boots for the bond reset by power-cycling
 //! (`power_cycle.rs`), which has to be written before the bonds are loaded.
 //!
+//! It also holds the MQTT broker settings a phone set over BLE (docs/mqtt-relay.md), with
+//! the broker's password and the client key.
+//!
 //! Storage layout: the bonds occupy the last two NOR flash sectors, the approval the
-//! two before them and the short-boot count the two before those (fixed end-of-flash
-//! regions — see docs/ble.md for the planned migration to named partitions).
+//! two before them, the short-boot count the two before those and the broker settings the
+//! four before those (fixed end-of-flash regions — see docs/ble.md for the planned
+//! migration to named partitions).
 
 use sequential_storage::map::{SerializationError, Value};
 use trouble_host::connection::SecurityLevel;
@@ -144,6 +148,11 @@ mod hardware {
     const ACCESS_BUFFER_BYTES: usize = 768;
     /// So is the short-boot count in its own.
     const SHORT_BOOTS_KEY: u8 = 0;
+    /// The MQTT broker settings in theirs: chunks under keys 0, 1, ... and their count.
+    const BROKER_COUNT_KEY: u8 = 0xff;
+    const BROKER_CHUNK_BYTES: usize = 1024;
+    /// A chunk with its key and the map's item header.
+    const BROKER_BUFFER_BYTES: usize = BROKER_CHUNK_BYTES + 32;
 
     /// A map over one of the store's ranges, borrowing the shared flash for one
     /// operation. Nothing is cached, so the next one starts from the flash as it is.
@@ -163,6 +172,7 @@ mod hardware {
         range: Range<u32>,
         approval_range: Range<u32>,
         short_boots_range: Range<u32>,
+        broker_range: Range<u32>,
     }
 
     impl<'a, S: NorFlash + MultiwriteNorFlash> BondStore<'a, S> {
@@ -171,13 +181,74 @@ mod hardware {
             range: Range<u32>,
             approval_range: Range<u32>,
             short_boots_range: Range<u32>,
+            broker_range: Range<u32>,
         ) -> Self {
             Self {
                 storage,
                 range,
                 approval_range,
                 short_boots_range,
+                broker_range,
             }
+        }
+
+        /// Load the MQTT broker settings set over BLE, as
+        /// `core_interface::restore_mqtt_broker` takes them. Empty if there are none, or on
+        /// any flash error or a missing chunk: the phone sets them again.
+        pub(in crate::ble) async fn load_mqtt_broker(&mut self) -> alloc::vec::Vec<u8> {
+            let mut buffer = alloc::vec![0u8; BROKER_BUFFER_BYTES];
+            let mut map = map::<u8, _>(self.storage, self.broker_range.clone());
+            let count = match map.fetch_item::<u8>(&mut buffer, &BROKER_COUNT_KEY).await {
+                Ok(Some(count)) => count,
+                Ok(None) => return alloc::vec::Vec::new(),
+                Err(e) => {
+                    log::warn!("MQTT broker store: load failed ({:?}), none", e);
+                    return alloc::vec::Vec::new();
+                }
+            };
+            let mut out = alloc::vec::Vec::new();
+            for key in 0..count {
+                match map.fetch_item::<&[u8]>(&mut buffer, &key).await {
+                    Ok(Some(chunk)) => out.extend_from_slice(chunk),
+                    _ => {
+                        log::warn!("MQTT broker store: chunk {} missing, none", key);
+                        return alloc::vec::Vec::new();
+                    }
+                }
+            }
+            out
+        }
+
+        /// Persist the MQTT broker settings (`core_interface::mqtt_broker_to_store`, empty
+        /// to erase them). They have their own range: up to about 6 KB, in chunks of
+        /// `BROKER_CHUNK_BYTES` and a count. Each change erases the range and writes them
+        /// again: the settings change rarely.
+        pub(in crate::ble) async fn store_mqtt_broker(&mut self, bytes: &[u8]) -> Result<(), ()> {
+            self.clear_mqtt_broker().await?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let mut buffer = alloc::vec![0u8; BROKER_BUFFER_BYTES];
+            let mut map = map::<u8, _>(self.storage, self.broker_range.clone());
+            let mut count: u8 = 0;
+            for chunk in bytes.chunks(BROKER_CHUNK_BYTES) {
+                map.store_item(&mut buffer, &count, &chunk)
+                    .await
+                    .map_err(|e| log::error!("MQTT broker store: write failed: {:?}", e))?;
+                count += 1;
+            }
+            // Last: without it, a half-written set reads as none.
+            map.store_item(&mut buffer, &BROKER_COUNT_KEY, &count)
+                .await
+                .map_err(|e| log::error!("MQTT broker store: write failed: {:?}", e))
+        }
+
+        /// Erase the MQTT broker settings, for a change and for the bond reset.
+        pub(in crate::ble) async fn clear_mqtt_broker(&mut self) -> Result<(), ()> {
+            map::<u8, _>(self.storage, self.broker_range.clone())
+                .erase_all()
+                .await
+                .map_err(|e| log::error!("MQTT broker store: erase failed: {:?}", e))
         }
 
         /// Load the count of short boots in a row. 0 if there is none, or on any

@@ -58,7 +58,7 @@ broker_url = "mqtt://192.168.0.100:1883"   # or mqtts:// for TLS
 auth_mode  = "basic"                        # "none", "basic" (username/password) or "mtls"
 ```
 
-Any MQTT broker works as a relay for remote access: the app and the device talk through it with the end-to-end encrypted secure channel, so the broker never sees the state or the commands, and TLS and broker credentials are optional hardening. See [MQTT relay](docs/mqtt-relay.md).
+Any MQTT broker works as a relay for remote access: the app and the device talk through it with the end-to-end encrypted secure channel, so the broker never sees the state or the commands, and TLS and broker credentials are optional hardening. The app sets the broker over BLE; `broker_url` is only a development default (leave it empty for none). See [MQTT relay](docs/mqtt-relay.md).
 
 To reach the broker over a cellular modem instead of WiFi, disable `[network.wifi]` and set the SIM's APN in `[network.lte]` (see [LTE](docs/lte.md)). Per-board settings live under `[hardware.esp]` / `[hardware.pc]`, including CAN buses (`[[hardware.<board>.can_buses]]`, where order determines `bus_id`) and BLE options. The `board` and `platform` values can be overridden with `--board` and `--platform`. To reverse engineer a car, `[network.can_logger] enabled = true` streams the CAN buses to SavvyCAN over WiFi (see [CAN bus](docs/can.md#savvycan-logging)). Hardware profiles in `hardware-profiles/` are ready-made pin/CAN setups for specific devices; anything set in `config.toml`, including `board`, wins over the profile.
 

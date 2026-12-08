@@ -176,6 +176,8 @@ mod hardware {
                     stored
                 );
                 let _ = bond_store.clear_bonds().await;
+                // The broker settings belong to the owner too (docs/mqtt-relay.md).
+                let _ = bond_store.clear_mqtt_broker().await;
             }
             Self {
                 clear_at: (boot.store != 0)
@@ -232,11 +234,13 @@ mod hardware {
         let bond_store_range = (capacity - 2 * sector) as u32..capacity as u32;
         let approval_range = (capacity - 4 * sector) as u32..(capacity - 2 * sector) as u32;
         let short_boots_range = (capacity - 6 * sector) as u32..(capacity - 4 * sector) as u32;
+        let broker_range = (capacity - 10 * sector) as u32..(capacity - 6 * sector) as u32;
         let mut bond_store = BondStore::new(
             &mut flash_async,
             bond_store_range,
             approval_range,
             short_boots_range,
+            broker_range,
         );
 
         let mut short_boot = ShortBoot::count(&mut bond_store, power_cycle_reset).await;
@@ -259,6 +263,11 @@ mod hardware {
         let client_keys = bond_store.load_client_keys().await;
         if core_interface::restore_client_keys(&client_keys) {
             log::info!("Client keys: restored from flash");
+        }
+        // Also lets the MQTT driver start, with or without settings.
+        let broker = bond_store.load_mqtt_broker().await;
+        if core_interface::restore_mqtt_broker(&broker) {
+            log::info!("MQTT broker settings: restored from flash");
         }
 
         let loaded_bonds = bond_store.load_bonds().await;
@@ -359,6 +368,9 @@ mod hardware {
                     }
                     if let Some(keys) = core_interface::try_take_client_keys_to_store() {
                         let _ = bond_store.store_client_keys(&keys).await;
+                    }
+                    if let Some(broker) = core_interface::try_take_mqtt_broker_to_store() {
+                        let _ = bond_store.store_mqtt_broker(&broker).await;
                     }
 
                     let pairing_open = core_interface::is_pairing_window_open();
@@ -661,6 +673,9 @@ mod hardware {
         if let Some(keys) = core_interface::try_take_client_keys_to_store() {
             let _ = bond_store.store_client_keys(&keys).await;
         }
+        if let Some(broker) = core_interface::try_take_mqtt_broker_to_store() {
+            let _ = bond_store.store_mqtt_broker(&broker).await;
+        }
         log::warn!("SYSTEM: restarting");
         // Lets the BLE runner send a pending disconnect and the log drain.
         embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
@@ -805,10 +820,11 @@ mod hardware {
                 conn.next(),
                 BOND_OPS.receive(),
                 select(encryption_poll, wait_until(short_boot.clear_at)),
-                select3(
+                select4(
                     core_interface::can_read_write_approval_to_store(),
                     core_interface::phone_validations_to_store(),
                     core_interface::client_keys_to_store(),
+                    core_interface::mqtt_broker_to_store(),
                 ),
             )
             .await
@@ -820,18 +836,22 @@ mod hardware {
                     short_boot.clear(bond_store).await;
                     continue;
                 }
-                // Approvals, validations and client keys arrive over this connection, so
-                // persist them while it lasts.
-                Either4::Fourth(Either3::First(approval)) => {
+                // Approvals, validations, client keys and broker settings arrive over
+                // this connection, so persist them while it lasts.
+                Either4::Fourth(Either4::First(approval)) => {
                     let _ = bond_store.store_can_rw_approval(approval).await;
                     continue;
                 }
-                Either4::Fourth(Either3::Second(validations)) => {
+                Either4::Fourth(Either4::Second(validations)) => {
                     let _ = bond_store.store_phone_validations(&validations).await;
                     continue;
                 }
-                Either4::Fourth(Either3::Third(keys)) => {
+                Either4::Fourth(Either4::Third(keys)) => {
                     let _ = bond_store.store_client_keys(&keys).await;
+                    continue;
+                }
+                Either4::Fourth(Either4::Fourth(broker)) => {
+                    let _ = bond_store.store_mqtt_broker(&broker).await;
                     continue;
                 }
                 Either4::Second(op) => {

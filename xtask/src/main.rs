@@ -217,7 +217,14 @@ fn wifi_enabled_default() -> bool {
 
 #[derive(Deserialize)]
 pub struct MqttConfig {
+    /// The built-in broker, a development default used while no broker is set over BLE
+    /// (docs/mqtt-relay.md). Empty for none.
+    #[serde(default)]
     pub broker_url: String,
+    /// ESP: build TLS in (`mqtts://`, about 540 KB of flash), so a `mqtts://` broker can be
+    /// set over BLE. Required with LTE.
+    #[serde(default = "tls_support_default")]
+    pub tls_support: bool,
     /// No longer used: the device's MQTT client ID is its device key ID
     /// (docs/mqtt-relay.md in the contracts). Only read to warn about it.
     pub client_id: Option<String>,
@@ -230,6 +237,10 @@ pub struct MqttConfig {
     // Used for basic auth
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+fn tls_support_default() -> bool {
+    true
 }
 
 fn auth_mode_default() -> String {
@@ -547,7 +558,11 @@ pub fn checked_mqtt_security(config: &Config) -> MqttSecurity {
              device key ID. Remove it from config.toml."
         );
     }
-    if security == MqttSecurity::Plain {
+    if !mqtt.broker_url.is_empty() {
+        // Exits on a malformed URL.
+        let _ = parse_broker_url(&mqtt.broker_url);
+    }
+    if security == MqttSecurity::Plain && !mqtt.broker_url.is_empty() {
         eprintln!(
             "\u{2139}\u{fe0f}  MQTT uses plain TCP ({}): the car's state and commands stay end-to-end \
              encrypted, but the broker password and who talks to the device are visible on the \
@@ -1209,6 +1224,7 @@ mod mqtt_security_tests {
     fn mqtt(url: &str, auth: &str) -> MqttConfig {
         MqttConfig {
             broker_url: url.into(),
+            tls_support: true,
             client_id: None,
             auth_mode: auth.into(),
             ca_cert_file: Some("certs/ca.pem".into()),

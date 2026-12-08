@@ -16,6 +16,7 @@ fn main() -> Result<()> {
     generate_secure_channel_constants()?;
     generate_lan_constants()?;
     generate_relay_constants()?;
+    generate_broker_settings_constants()?;
 
     Ok(())
 }
@@ -485,6 +486,61 @@ fn generate_relay_constants() -> Result<()> {
              pub const RELAY_IDLE_STATE_INTERVAL_MS: u64 = {idle_state} * 1_000;\n\
              /// A relay session gets a system state at least this often (ms), even unchanged.\n\
              pub const RELAY_SYSTEM_STATE_REPEAT_MS: u64 = {system_repeat};\n"
+        ),
+    )
+}
+
+/// The limits of the broker settings set over BLE (`[mqtt.broker_settings]`,
+/// docs/mqtt-relay.md in the contracts), for `mqtt_broker.rs`.
+fn generate_broker_settings_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let settings = transport
+        .get("mqtt")
+        .and_then(|m| m.get("broker_settings"))
+        .expect("transport.toml is missing [mqtt.broker_settings]; update the contracts submodule");
+    let int = |key: &str| {
+        let v = settings
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| {
+                panic!("transport.toml is missing integer mqtt.broker_settings.{key}")
+            });
+        assert!(
+            v > 0 && v <= 4096,
+            "transport.toml mqtt.broker_settings.{key} out of range"
+        );
+        v
+    };
+    assert_eq!(
+        int("pinned_public_key_bytes"),
+        32,
+        "transport.toml mqtt.broker_settings.pinned_public_key_bytes changed; update core_interface::mqtt_broker"
+    );
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("broker_settings.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// Longest broker URL set over BLE, in bytes.\n\
+             pub const MQTT_MAX_URL_BYTES: usize = {};\n\
+             /// Longest username, in bytes.\n\
+             pub const MQTT_MAX_USERNAME_BYTES: usize = {};\n\
+             /// Longest password, in bytes.\n\
+             pub const MQTT_MAX_PASSWORD_BYTES: usize = {};\n\
+             /// Longest CA certificate (DER), in bytes.\n\
+             pub const MQTT_MAX_CA_CERTIFICATE_BYTES: usize = {};\n\
+             /// Longest client certificate (DER), in bytes.\n\
+             pub const MQTT_MAX_CLIENT_CERTIFICATE_BYTES: usize = {};\n\
+             /// Longest client private key (DER), in bytes.\n\
+             pub const MQTT_MAX_CLIENT_PRIVATE_KEY_BYTES: usize = {};\n",
+            int("max_url_bytes"),
+            int("max_username_bytes"),
+            int("max_password_bytes"),
+            int("max_ca_certificate_bytes"),
+            int("max_client_certificate_bytes"),
+            int("max_client_private_key_bytes"),
         ),
     )
 }

@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use core_interface::MqttTls;
+use core_interface::proto::MqttBrokerConnection as Status;
+use core_interface::{MqttBroker, MqttCertBytes, MqttClientIdentity, MqttTrust};
 use rust_mqtt::{
     Bytes,
     buffer::AllocBuffer,
@@ -11,8 +12,12 @@ use rust_mqtt::{
     client::options::{
         ConnectOptions, DisconnectOptions, PublicationOptions, SubscriptionOptions, TopicReference,
     },
-    types::{MqttBinary, MqttString, TopicFilter, TopicName},
+    types::{MqttBinary, MqttString, ReasonCode, TopicFilter, TopicName},
 };
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 
 /// Adapts a non-blocking stream (a `std::net::TcpStream`, or TLS over one) to
 /// `embedded_io_async`'s `Read` and `Write` traits by polling every 1 ms via Embassy
@@ -72,13 +77,25 @@ const MAX_PENDING_FRAMES: usize = 8;
 
 /// One session with the broker for the relay (docs/mqtt-relay.md in the contracts):
 /// connects with the device's client ID, subscribes to its device topics, then moves
-/// secure channel frames both ways until an error, at which point it returns `Err(())`
-/// so the caller reconnects. Nothing but frames is sent or accepted.
+/// secure channel frames both ways until an error, at which point it returns why, for the
+/// app (`MqttBrokerState.connection`), so the caller reconnects. Nothing but frames is sent
+/// or accepted.
 async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
     transport: NonBlockingTcpStream<S>,
-    username: &'static str,
-    password: &'static str,
-) -> Result<(), ()> {
+    username: &str,
+    password: &str,
+) -> Status {
+    match mqtt_session(transport, username, password).await {
+        Ok(()) => Status::Unreachable,
+        Err(status) => status,
+    }
+}
+
+async fn mqtt_session<S: std::io::Read + std::io::Write>(
+    transport: NonBlockingTcpStream<S>,
+    username: &str,
+    password: &str,
+) -> Result<(), Status> {
     use embassy_time::{Duration, Instant};
 
     let (Some(client_id), Some(filter)) = (
@@ -86,7 +103,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
         core_interface::relay_subscribe_filter(),
     ) else {
         log::warn!("MQTT: no device identity yet");
-        return Err(());
+        return Err(Status::Connecting);
     };
 
     let mut buffer = AllocBuffer;
@@ -108,6 +125,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
         .await
         .map_err(|e| {
             log::warn!("MQTT: connect failed: {:?}", e);
+            connect_failure(&e)
         })?;
 
     log::info!("MQTT: connected as '{client_id}', subscribing to '{filter}'");
@@ -118,6 +136,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
         .await
         .map_err(|e| {
             log::warn!("MQTT: subscribe failed: {:?}", e);
+            Status::Unreachable
         })?;
 
     // The broker may refuse the subscription (its ACL) and keep the connection open.
@@ -143,22 +162,27 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
             let _ = client.disconnect(&DisconnectOptions::new()).await;
             // Retrying can't help until the broker's settings change: save mobile data.
             // The caller waits 5 s more.
+            core_interface::set_mqtt_broker_connection(Status::Refused);
             embassy_time::Timer::after(Duration::from_secs(55)).await;
-            return Err(());
+            return Err(Status::Refused);
         }
         Ok(Err(e)) => {
             log::warn!("MQTT: subscribe failed: {:?}", e);
-            return Err(());
+            return Err(Status::Unreachable);
         }
         Err(_timeout) => {
             log::warn!("MQTT: the broker didn't answer the subscription");
-            return Err(());
+            return Err(Status::Unreachable);
         }
     }
 
     let Some(relay) = core_interface::relay_connect() else {
-        return Err(());
+        return Err(Status::Connecting);
     };
+    // Ends the relay's sessions however this one ends, also when the driver drops it for
+    // new broker settings.
+    let _relay = RelayGuard(relay);
+    core_interface::set_mqtt_broker_connection(Status::Connected);
     log::info!("MQTT: relay ready");
 
     let result = async {
@@ -190,7 +214,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
                     }
                     Err(e) => {
                         log::warn!("MQTT: publish failed: {:?}", e);
-                        return Err(());
+                        return Err(Status::Unreachable);
                     }
                 }
             }
@@ -198,6 +222,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
             if last_ping.elapsed() >= keepalive {
                 client.ping().await.map_err(|e| {
                     log::warn!("MQTT: ping failed: {:?}", e);
+                    Status::Unreachable
                 })?;
                 last_ping = Instant::now();
             }
@@ -226,7 +251,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
                     if !matches!(e, MqttError::Disconnect { .. }) {
                         client.abort().await;
                     }
-                    return Err(());
+                    return Err(Status::Unreachable);
                 }
                 Ok(Ok(Event::Publish(p))) => {
                     // Never blocks on a downstream queue: the dispatcher answers through
@@ -258,7 +283,7 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
                             }
                             Err(e) => {
                                 log::warn!("MQTT: publish failed: {:?}", e);
-                                return Err(());
+                                return Err(Status::Unreachable);
                             }
                         }
                     }
@@ -278,39 +303,140 @@ async fn run_mqtt_session<S: std::io::Read + std::io::Write>(
         }
     }
     .await;
-    core_interface::relay_disconnect(relay);
     result
 }
 
-/// The rustls client configuration for `tls`: the broker must chain to `ca_pem`;
-/// with a client certificate the device presents it (mTLS).
-fn tls_client_config(tls: &MqttTls) -> Result<Arc<rustls::ClientConfig>, String> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+/// Ends the relay's broker session when dropped.
+struct RelayGuard(core_interface::RelayConnection);
 
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(tls.ca_pem) {
-        let cert = cert.map_err(|e| format!("CA certificate: {e}"))?;
-        roots
-            .add(cert)
-            .map_err(|e| format!("CA certificate: {e}"))?;
+impl Drop for RelayGuard {
+    fn drop(&mut self) {
+        core_interface::relay_disconnect(self.0);
     }
-    if roots.is_empty() {
-        return Err("CA certificate: no certificate in the PEM".into());
+}
+
+/// Why the broker refused the connection, for the app.
+fn connect_failure(e: &MqttError<'_>) -> Status {
+    match e {
+        MqttError::Disconnect {
+            reason: ReasonCode::BadUserNameOrPassword | ReasonCode::NotAuthorized,
+            ..
+        } => Status::LoginRefused,
+        MqttError::Disconnect { .. } => Status::Refused,
+        _ => Status::Unreachable,
     }
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(roots);
-    let config = match &tls.client {
+}
+
+/// Accepts the broker's certificate only if its public key is the pinned one
+/// (`MqttTrust::PinnedKey`): neither the chain nor the name is checked, the key is. The
+/// handshake's signatures are still verified, so the broker must hold that key.
+#[derive(Debug)]
+struct PinnedKeyVerifier {
+    pinned: [u8; 32],
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedKeyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match core_interface::certificate_public_key_sha256(end_entity.as_ref()) {
+            Some(hash) if hash == self.pinned => Ok(ServerCertVerified::assertion()),
+            Some(_) => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )),
+            None => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn certificates(bytes: &MqttCertBytes, what: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = match bytes {
+        MqttCertBytes::Pem(pem) => CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{what}: {e}"))?,
+        MqttCertBytes::Der(der) => vec![CertificateDer::from(der.clone())],
+    };
+    if certs.is_empty() {
+        return Err(format!("{what}: no certificate"));
+    }
+    Ok(certs)
+}
+
+/// The rustls client configuration for a `mqtts://` broker: its certificate checked
+/// against `trust`, and with a client certificate the device presents it (mTLS). There is
+/// no configuration without verification.
+fn tls_client_config(
+    trust: &MqttTrust,
+    client: Option<&MqttClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    let builder = match trust {
+        MqttTrust::PublicRoots => {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            builder.with_root_certificates(roots)
+        }
+        MqttTrust::Ca(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in certificates(ca, "CA certificate")? {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("CA certificate: {e}"))?;
+            }
+            builder.with_root_certificates(roots)
+        }
+        MqttTrust::PinnedKey(pinned) => {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedKeyVerifier {
+                    pinned: *pinned,
+                    algorithms: provider.signature_verification_algorithms,
+                }))
+        }
+    };
+    let config = match client {
         Some(client) => {
-            let chain = CertificateDer::pem_slice_iter(client.cert_pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("client certificate: {e}"))?;
-            let key = PrivateKeyDer::from_pem_slice(client.key_pem)
-                .map_err(|e| format!("client key: {e}"))?;
+            let chain = certificates(&client.certificate, "client certificate")?;
+            let key =
+                match &client.private_key {
+                    MqttCertBytes::Pem(pem) => PrivateKeyDer::from_pem_slice(pem)
+                        .map_err(|e| format!("client key: {e}"))?,
+                    MqttCertBytes::Der(der) => PrivateKeyDer::try_from(der.clone())
+                        .map_err(|e| format!("client key: {e}"))?,
+                };
             builder
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| format!("client certificate: {e}"))?
@@ -320,87 +446,139 @@ fn tls_client_config(tls: &MqttTls) -> Result<Arc<rustls::ClientConfig>, String>
     Ok(Arc::new(config))
 }
 
+/// Why a TLS handshake failed, for the app.
+fn tls_failure(e: &std::io::Error) -> Status {
+    match e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::InvalidCertificate(_)) => Status::CertificateNotTrusted,
+        _ => Status::TlsFailed,
+    }
+}
+
 /// Runs the TLS handshake on a non-blocking `stream`, verifying the broker's
 /// certificate against `broker_host`.
 async fn tls_handshake(
     config: &Arc<rustls::ClientConfig>,
-    broker_host: &'static str,
+    broker_host: &str,
     mut stream: std::net::TcpStream,
-) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, String> {
-    let name = rustls::pki_types::ServerName::try_from(broker_host)
-        .map_err(|e| format!("broker host '{broker_host}': {e}"))?;
-    let mut conn =
-        rustls::ClientConnection::new(config.clone(), name).map_err(|e| e.to_string())?;
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, Status> {
+    let name = ServerName::try_from(broker_host.to_string()).map_err(|e| {
+        log::warn!("MQTT: broker host '{broker_host}': {e}");
+        Status::TlsFailed
+    })?;
+    let mut conn = rustls::ClientConnection::new(config.clone(), name).map_err(|e| {
+        log::warn!("MQTT: TLS: {e}");
+        Status::TlsFailed
+    })?;
     let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_secs(30);
     while conn.is_handshaking() {
         match conn.complete_io(&mut stream) {
             Ok(_) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if embassy_time::Instant::now() > deadline {
-                    return Err("handshake timed out".into());
+                    log::warn!("MQTT: TLS handshake timed out");
+                    return Err(Status::Unreachable);
                 }
                 embassy_time::Timer::after(embassy_time::Duration::from_millis(1)).await;
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                log::warn!("MQTT: TLS handshake failed: {e}");
+                return Err(tls_failure(&e));
+            }
         }
     }
     Ok(rustls::StreamOwned::new(conn, stream))
 }
 
-/// Public MQTT driver task. Opens a non-blocking TCP connection to the broker (with
-/// TLS when `tls` is set), runs the session, and reconnects on any failure.
-#[embassy_executor::task]
-pub async fn mqtt_driver_task(
-    broker_host: &'static str,
-    broker_port: u16,
-    username: &'static str,
-    password: &'static str,
-    tls: Option<MqttTls>,
-) {
-    use embassy_time::{Duration, Timer};
-
-    let tls_config = match tls.as_ref().map(tls_client_config).transpose() {
-        Ok(config) => config,
+/// Connects to `broker` (TCP, then TLS for `mqtts://`) and runs a session until it ends.
+/// Returns why it ended, for the app.
+async fn connect_and_run(broker: &MqttBroker) -> Status {
+    let tls_config = match &broker.trust {
+        None => None,
+        Some(trust) => match tls_client_config(trust, broker.client.as_ref()) {
+            Ok(config) => Some(config),
+            Err(e) => {
+                // Never falls back to plain TCP.
+                log::error!("MQTT: TLS settings rejected ({e})");
+                return Status::TlsFailed;
+            }
+        },
+    };
+    let addr = format!("{}:{}", broker.host, broker.port);
+    log::info!("MQTT: connecting to {}", addr);
+    let stream = match std::net::TcpStream::connect(&addr) {
+        Ok(s) => s,
         Err(e) => {
-            // A bad certificate won't fix itself: stay offline rather than fall back
-            // to plain TCP.
-            log::error!("MQTT: TLS settings rejected ({e}); MQTT stays off");
-            return;
+            log::warn!("MQTT: TCP connect failed: {}", e);
+            return Status::Unreachable;
         }
     };
-
-    loop {
-        let addr = format!("{}:{}", broker_host, broker_port);
-        log::info!("MQTT: connecting to {}", addr);
-
-        let stream = match std::net::TcpStream::connect(&addr) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("MQTT: TCP connect failed: {}, retrying in 5s", e);
-                Timer::after(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-        stream
-            .set_nonblocking(true)
-            .expect("set_nonblocking failed");
-
-        let result = match &tls_config {
-            None => run_mqtt_session(NonBlockingTcpStream(stream), username, password).await,
-            Some(config) => match tls_handshake(config, broker_host, stream).await {
-                Ok(tls_stream) => {
-                    log::info!("MQTT: TLS established");
-                    run_mqtt_session(NonBlockingTcpStream(tls_stream), username, password).await
-                }
-                Err(e) => {
-                    log::warn!("MQTT: TLS handshake failed: {e}");
-                    Err(())
-                }
-            },
-        };
-        if result.is_err() {
-            log::info!("MQTT: session ended, reconnecting in 5s");
+    stream
+        .set_nonblocking(true)
+        .expect("set_nonblocking failed");
+    match &tls_config {
+        None => {
+            run_mqtt_session(
+                NonBlockingTcpStream(stream),
+                &broker.username,
+                &broker.password,
+            )
+            .await
         }
-        Timer::after(Duration::from_secs(5)).await;
+        Some(config) => match tls_handshake(config, &broker.host, stream).await {
+            Ok(tls_stream) => {
+                log::info!("MQTT: TLS established");
+                run_mqtt_session(
+                    NonBlockingTcpStream(tls_stream),
+                    &broker.username,
+                    &broker.password,
+                )
+                .await
+            }
+            Err(status) => status,
+        },
+    }
+}
+
+/// Returns once the broker settings differ from `generation`.
+async fn broker_changed_since(generation: u32) {
+    while core_interface::mqtt_broker_generation() == generation {
+        core_interface::mqtt_broker_changed().await;
+    }
+}
+
+/// Public MQTT driver task. Connects to the broker of `core_interface::mqtt_broker` (set
+/// over BLE, or the built-in one), runs the session, reports how it went, and reconnects
+/// on any failure, or at once when the settings change.
+#[embassy_executor::task]
+pub async fn mqtt_driver_task() {
+    use embassy_futures::select::{Either, select};
+    use embassy_time::{Duration, Timer};
+
+    core_interface::mqtt_broker_ready().await;
+    loop {
+        let generation = core_interface::mqtt_broker_generation();
+        let Some(broker) = core_interface::mqtt_broker() else {
+            log::info!("MQTT: no broker set, the relay is off");
+            core_interface::set_mqtt_broker_connection(Status::NotConfigured);
+            broker_changed_since(generation).await;
+            continue;
+        };
+        core_interface::set_mqtt_broker_connection(Status::Connecting);
+        let ended = select(connect_and_run(&broker), broker_changed_since(generation)).await;
+        let Either::First(status) = ended else {
+            log::info!("MQTT: broker settings changed, reconnecting");
+            continue;
+        };
+        core_interface::set_mqtt_broker_connection(status);
+        log::info!("MQTT: session ended, reconnecting in 5s");
+        // New settings don't wait.
+        let _ = select(
+            Timer::after(Duration::from_secs(5)),
+            broker_changed_since(generation),
+        )
+        .await;
     }
 }
