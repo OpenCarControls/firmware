@@ -33,8 +33,9 @@ hardware = [
     "dep:rand_core",
 ]
 
-# TLS for MQTT (mqtts://), through MbedTLS. xtask enables it only for a mqtts://
-# broker: it adds about 540 KB of flash.
+# TLS for MQTT (mqtts://), through MbedTLS. xtask enables it in every build with an
+# uplink, since the broker is set at runtime over BLE (`[network.mqtt] tls_support`
+# turns it off on WiFi-only builds): it adds about 540 KB of flash.
 mqtt-tls = [
     "hardware",
     "dep:mbedtls-rs",
@@ -128,9 +129,10 @@ embedded-storage-async = { version = "0.4", optional = true }
 rand_core = { version = "0.6", default-features = false, optional = true }
 # MbedTLS's RNG trait (`mbedtls-rs` takes a rand_core 0.10 `CryptoRng`).
 rand_core_010 = { package = "rand_core", version = "0.10", default-features = false, optional = true }
-# TLS for MQTT (mqtts://). 0.2 is the last release on esp-hal 1.1; software crypto,
-# from the prebuilt libraries (no chip feature, so no C toolchain needed).
-mbedtls-rs = { version = "=0.2.0", default-features = false, features = ["tls", "log"], optional = true }
+# TLS for MQTT (mqtts://). Software crypto, from the prebuilt libraries (the `tls`
+# profile and no chip feature, so no C toolchain needed). 0.4 for its certificate verify
+# callback: the pinned broker key and the public roots kept in flash.
+mbedtls-rs = { version = "=0.4.0", default-features = false, features = ["tls", "log"], optional = true }
 # Only for logging the free heap (after the TLS handshake, on LAN connections). Same
 # version xtask injects.
 esp-alloc = { version = "0.10.0", optional = true }

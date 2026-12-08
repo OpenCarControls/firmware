@@ -3,6 +3,7 @@ mod can;
 mod can_approval;
 mod can_logger;
 mod lan;
+mod mqtt_broker_store;
 mod network;
 mod phone_validations;
 mod restart;
@@ -15,6 +16,7 @@ pub use can::socket_can_task;
 pub use can_approval::{can_rw_approval_store_task, restore_can_rw_approval};
 pub use can_logger::can_logger_task;
 pub use lan::lan_task;
+pub use mqtt_broker_store::{mqtt_broker_store_task, restore_mqtt_broker};
 pub use network::mqtt_driver_task;
 pub use phone_validations::{phone_validations_store_task, restore_phone_validations};
 pub use secure_keys::{client_keys_store_task, restore_secure_keys};
@@ -29,6 +31,7 @@ pub fn start(spawner: &embassy_executor::Spawner) {
     spawner.spawn(can_rw_approval_store_task().unwrap());
     spawner.spawn(phone_validations_store_task().unwrap());
     spawner.spawn(client_keys_store_task().unwrap());
+    spawner.spawn(mqtt_broker_store_task().unwrap());
     core_interface::set_random_source(fill_random);
     spawner.spawn(system_command_task().unwrap());
 }
@@ -131,6 +134,9 @@ pub async fn system_command_task() {
             | Some(core_interface::proto::system_command::Action::SubmitPhoneValidationCode(_))
             | Some(core_interface::proto::system_command::Action::CancelPhoneValidation(_))
             | Some(core_interface::proto::system_command::Action::EnrollClientKey(_))
+            | Some(core_interface::proto::system_command::Action::SetMqttBroker(_))
+            | Some(core_interface::proto::system_command::Action::ClearMqttBroker(_))
+            | Some(core_interface::proto::system_command::Action::SetMqttClientCertificate(_))
             | None => {}
         }
     }

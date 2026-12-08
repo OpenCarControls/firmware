@@ -21,6 +21,7 @@ mod isotp;
 mod lan;
 mod lan_mdns;
 mod lifecycle;
+mod mqtt_broker;
 mod mqtt_tls;
 mod noise;
 mod pairing;
@@ -58,6 +59,17 @@ pub fn platform_id() -> u32 {
 // ── Public re-exports ─────────────────────────────────────────────────────────
 
 // Types
+pub use mqtt_broker::{
+    MQTT_MAX_CA_CERTIFICATE_BYTES, MQTT_MAX_CLIENT_CERTIFICATE_BYTES,
+    MQTT_MAX_CLIENT_PRIVATE_KEY_BYTES, MQTT_MAX_PASSWORD_BYTES, MQTT_MAX_URL_BYTES,
+    MQTT_MAX_USERNAME_BYTES, MqttBroker, MqttCertBytes, MqttClientIdentity, MqttTrust,
+    certificate_public_key_sha256, certificate_spki, certificate_subject,
+    clear_mqtt_broker_settings, encode_mqtt_broker, mqtt_broker, mqtt_broker_changed,
+    mqtt_broker_generation, mqtt_broker_ready, mqtt_broker_state, mqtt_broker_to_store,
+    parse_broker_url, public_key_sha256, reset_mqtt_broker_for_tests, restore_mqtt_broker,
+    set_builtin_mqtt_broker, set_mqtt_broker_connection, set_mqtt_tls_support,
+    try_take_mqtt_broker_to_store,
+};
 pub use mqtt_tls::{MqttClientCert, MqttTls};
 pub use types::{CanFilter, CanFrame, InboundCommand, Transport, VehicleStatePayload};
 

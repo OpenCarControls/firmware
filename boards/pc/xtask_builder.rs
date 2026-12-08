@@ -1,6 +1,6 @@
 use crate::{
     Config, LAUNCH_NAME_PREFIX, RustAnalyzerConfig, TargetBuilder, escape_rust_string,
-    firmware_dir, load_transport_contract, parse_broker_url,
+    firmware_dir, load_transport_contract,
     validate_ble_transport_contract,
 };
 use serde::Deserialize;
@@ -73,6 +73,10 @@ struct PcHardwareConfig {
     /// Where the clients' enrolled keys are kept (the ESP keeps them in flash).
     #[serde(default = "default_client_keys_file")]
     client_keys_file: String,
+    /// Where the broker settings a phone set over BLE are kept (the ESP keeps them in
+    /// flash). Holds the broker's password: written readable by the owner only.
+    #[serde(default = "default_mqtt_broker_file")]
+    mqtt_broker_file: String,
 }
 
 fn default_can_rw_approval_file() -> String {
@@ -89,6 +93,10 @@ fn default_device_identity_file() -> String {
 
 fn default_client_keys_file() -> String {
     "/tmp/opencar-client-keys.txt".to_string()
+}
+
+fn default_mqtt_broker_file() -> String {
+    "/tmp/opencar-mqtt-broker.txt".to_string()
 }
 
 pub struct Builder;
@@ -225,14 +233,12 @@ impl TargetBuilder for Builder {
             crate::mqtt_security_code(&config.network.mqtt, &mqtt_security);
 
         // Generate network constants and MQTT driver spawn
-        let (broker_host, broker_port) = parse_broker_url(&config.network.mqtt.broker_url);
         let ble_device_name = pc_hw
             .ble
             .device_name
             .as_deref()
             .unwrap_or(transport.ble.service.name.as_str());
         let ble_device_name = escape_rust_string(ble_device_name);
-        let broker_host = escape_rust_string(&broker_host);
         let paired_phones_file = escape_rust_string(&pc_hw.ble.paired_phones_file);
 
         if pc_hw.ble.max_bonded_phones == 0 || pc_hw.ble.http_port == 0 {
@@ -249,8 +255,8 @@ impl TargetBuilder for Builder {
         }
 
         let network_constants = format!(
-            "const MQTT_BROKER_HOST: &str = \"{host}\";\n\
-             const MQTT_BROKER_PORT: u16 = {port};\n\
+            "const MQTT_BROKER_URL: &str = \"{url}\";\n\
+             const MQTT_BROKER_FILE: &str = \"{mqtt_broker_path}\";\n\
              const BLE_DEVICE_NAME_BASE: &str = \"{ble_name}\";\n\
              const BLE_HTTP_BIND: &str = \"{ble_http_bind}\";\n\
              const BLE_HTTP_PORT: u16 = {ble_http_port};\n\
@@ -263,8 +269,8 @@ impl TargetBuilder for Builder {
              const CLIENT_KEYS_FILE: &str = \"{client_keys_path}\";\n\
              const MQTT_USERNAME: &str = \"{user}\";\n\
              const MQTT_PASSWORD: &str = \"{pass}\";",
-            host = broker_host,
-            port = broker_port,
+            url = escape_rust_string(&config.network.mqtt.broker_url),
+            mqtt_broker_path = escape_rust_string(&pc_hw.mqtt_broker_file),
             ble_name = ble_device_name,
             ble_http_bind = pc_hw.ble.http_bind,
             ble_http_port = pc_hw.ble.http_port,
@@ -283,15 +289,8 @@ impl TargetBuilder for Builder {
              .spawn(board_pc::ble_http_task(BLE_HTTP_BIND, BLE_HTTP_PORT, BLE_DEVICE_NAME_BASE, BLE_PAIRING_WINDOW_S).unwrap());\n"
             .to_string();
 
-        let mqtt_driver_spawn = "    spawner\n\
-             .spawn(board_pc::mqtt_driver_task(\n\
-             MQTT_BROKER_HOST,\n\
-             MQTT_BROKER_PORT,\n\
-             MQTT_USERNAME,\n\
-             MQTT_PASSWORD,\n\
-             MQTT_TLS,\n\
-             ).unwrap());\n"
-            .to_string();
+        let mqtt_driver_spawn =
+            "    spawner.spawn(board_pc::mqtt_driver_task().unwrap());\n".to_string();
 
         let can_logger = &config.network.can_logger;
         let can_logger_spawn = if can_logger.enabled {

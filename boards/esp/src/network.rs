@@ -18,7 +18,7 @@ mod hardware {
     use core::cell::Cell;
 
     use crate::uplink::WifiUplink;
-    use core_interface::MqttTls;
+    use core_interface::proto::MqttBrokerConnection as Status;
     use embassy_net::{Runner, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket};
     use esp_radio::wifi::sta::StationConfig;
     use esp_radio::wifi::{
@@ -35,7 +35,7 @@ mod hardware {
             ConnectOptions, DisconnectOptions, PublicationOptions, SubscriptionOptions,
             TopicReference,
         },
-        types::{MqttBinary, MqttString, TopicFilter, TopicName},
+        types::{MqttBinary, MqttString, ReasonCode, TopicFilter, TopicName},
     };
 
     // 1 socket for the MQTT TCP connection + 1 to check the broker over WiFi while the
@@ -132,13 +132,14 @@ mod hardware {
 
     // ─── TLS ──────────────────────────────────────────────────────────────────
 
-    /// TLS through MbedTLS, only in builds for a mqtts:// broker.
+    /// TLS through MbedTLS, in builds with the `mqtt-tls` feature.
     #[cfg(feature = "mqtt-tls")]
     mod tls {
         use alloc::ffi::CString;
-        use core::ffi::CStr;
+        use core::ffi::{c_int, c_void};
 
-        use core_interface::MqttTls;
+        use core_interface::{MqttBroker, MqttCertBytes, MqttTrust};
+        use mbedtls_rs::sys;
 
         /// MbedTLS's random source: the hardware RNG, a true random source while the radio
         /// runs (BLE always does).
@@ -162,10 +163,138 @@ mod hardware {
 
         impl rand_core_010::TryCryptoRng for TlsRng {}
 
-        /// The parsed TLS settings, built once per boot.
-        pub(super) struct TlsSetup {
-            pub(super) tls: mbedtls_rs::Tls<'static>,
-            pub(super) config: mbedtls_rs::ClientSessionConfig<'static>,
+        /// Starts MbedTLS. Once per boot: the MQTT driver keeps it.
+        pub(super) fn start() -> Result<mbedtls_rs::Tls<'static>, &'static str> {
+            use static_cell::StaticCell;
+            static RNG: StaticCell<TlsRng> = StaticCell::new();
+            mbedtls_rs::Tls::new(RNG.init(TlsRng)).map_err(|_| "TLS already started")
+        }
+
+        /// The public roots the firmware ships with (`MqttTrust::PublicRoots`, see
+        /// `roots/README.md`), in DER, kept in flash. One is parsed only when a broker's
+        /// chain names it as its issuer.
+        static PUBLIC_ROOTS: &[&[u8]] = &[
+            include_bytes!("../roots/isrg-root-x1.der"),
+            include_bytes!("../roots/isrg-root-x2.der"),
+            include_bytes!("../roots/gts-root-r1.der"),
+            include_bytes!("../roots/gts-root-r4.der"),
+            include_bytes!("../roots/amazon-root-ca-1.der"),
+            include_bytes!("../roots/digicert-global-root-g2.der"),
+            include_bytes!("../roots/usertrust-rsa.der"),
+        ];
+
+        /// The bytes an MbedTLS buffer points to.
+        ///
+        /// # Safety
+        /// `buf` must point to `len` readable bytes that outlive the returned slice.
+        unsafe fn buf_bytes<'a>(buf: &sys::mbedtls_x509_buf) -> &'a [u8] {
+            if buf.p.is_null() {
+                return &[];
+            }
+            unsafe { core::slice::from_raw_parts(buf.p, buf.len) }
+        }
+
+        /// Whether `cert` (a certificate of the broker's chain) is signed by `root` (DER).
+        fn issued_by(cert: *mut sys::mbedtls_x509_crt, root: &'static [u8]) -> bool {
+            // SAFETY: `root_crt` is initialised before use and freed after; the parse
+            // doesn't copy `root`, which is in flash for the whole program; `cert` is a
+            // certificate MbedTLS handed to the verify callback.
+            unsafe {
+                let mut root_crt: sys::mbedtls_x509_crt = core::mem::zeroed();
+                sys::mbedtls_x509_crt_init(&mut root_crt);
+                let parsed = sys::mbedtls_x509_crt_parse_der_nocopy(
+                    &mut root_crt,
+                    root.as_ptr(),
+                    root.len(),
+                ) == 0;
+                let mut flags = 0u32;
+                let verified = parsed
+                    && sys::mbedtls_x509_crt_verify(
+                        cert,
+                        &mut root_crt,
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                        &mut flags,
+                        None,
+                        core::ptr::null_mut(),
+                    ) == 0;
+                sys::mbedtls_x509_crt_free(&mut root_crt);
+                verified
+            }
+        }
+
+        /// The verify callback for `MqttTrust::PublicRoots`: the CA chain is only a
+        /// placeholder, so MbedTLS marks the top of the broker's chain not trusted. That
+        /// mark is cleared if one of the public roots, found by the certificate's issuer
+        /// name, signed it. Every other check (the name, the rest of the chain) stays.
+        unsafe extern "C" fn verify_public_roots(
+            _ctx: *mut c_void,
+            crt: *mut sys::mbedtls_x509_crt,
+            _depth: c_int,
+            flags: *mut u32,
+        ) -> c_int {
+            // SAFETY: MbedTLS passes a valid certificate and flags for this call.
+            unsafe {
+                if *flags & sys::MBEDTLS_X509_BADCERT_NOT_TRUSTED == 0 {
+                    return 0;
+                }
+                let issuer = buf_bytes(&(*crt).issuer_raw);
+                let trusted = PUBLIC_ROOTS.iter().any(|root| {
+                    core_interface::certificate_subject(root) == Some(issuer)
+                        && issued_by(crt, root)
+                });
+                if trusted {
+                    *flags &= !sys::MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+                }
+            }
+            0
+        }
+
+        /// The verify callback for `MqttTrust::PinnedKey`, with `ctx` pointing to the
+        /// pinned SHA-256: the broker's certificate (depth 0) must have that public key.
+        /// Neither the chain nor the name is checked. The callback sees the certificates
+        /// from the top of the chain down to the broker's, so the verdict is the last one.
+        unsafe extern "C" fn verify_pinned_key(
+            ctx: *mut c_void,
+            crt: *mut sys::mbedtls_x509_crt,
+            depth: c_int,
+            flags: *mut u32,
+        ) -> c_int {
+            // SAFETY: `ctx` is the `[u8; 32]` the session config was built with, which
+            // outlives the session; MbedTLS passes a valid certificate and flags.
+            unsafe {
+                if depth > 0 {
+                    *flags = 0;
+                    return 0;
+                }
+                let pinned = &*(ctx as *const [u8; 32]);
+                let spki = buf_bytes(&(*crt).pk_raw);
+                if !spki.is_empty() && core_interface::public_key_sha256(spki) == *pinned {
+                    *flags = 0;
+                } else {
+                    *flags |= sys::MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+                }
+            }
+            0
+        }
+
+        /// What a TLS session borrows for its whole life: the broker's name and the pinned
+        /// key. Built before the session, in the same scope.
+        pub(super) struct TlsInputs {
+            server_name: CString,
+            pinned: [u8; 32],
+        }
+
+        impl TlsInputs {
+            pub(super) fn new(broker: &MqttBroker) -> Result<Self, &'static str> {
+                Ok(Self {
+                    server_name: CString::new(broker.host.as_str()).map_err(|_| "broker host")?,
+                    pinned: match &broker.trust {
+                        Some(MqttTrust::PinnedKey(hash)) => *hash,
+                        _ => [0; 32],
+                    },
+                })
+            }
         }
 
         /// MbedTLS parses PEM from a NUL-terminated string.
@@ -174,48 +303,68 @@ mod hardware {
             CString::new(pem).ok()
         }
 
-        /// Parses the CA, the device certificate and key, and pins the broker's name for
-        /// hostname verification.
-        pub(super) fn tls_setup(
-            tls: &MqttTls,
-            broker_host: &'static str,
-        ) -> Result<TlsSetup, &'static str> {
-            use mbedtls_rs::{
-                AuthMode, Certificate, ClientSessionConfig, Credentials, PrivateKey, X509,
-            };
-            use static_cell::StaticCell;
-
-            static RNG: StaticCell<TlsRng> = StaticCell::new();
-
-            let ca = pem_cstr(tls.ca_pem).ok_or("CA certificate isn't PEM text")?;
-            let ca_chain = Certificate::new(X509::PEM(&ca)).map_err(|_| "CA certificate")?;
-            let creds = match &tls.client {
-                Some(client) => {
-                    let cert =
-                        pem_cstr(client.cert_pem).ok_or("client certificate isn't PEM text")?;
-                    let key = pem_cstr(client.key_pem).ok_or("client key isn't PEM text")?;
-                    Some(Credentials {
-                        certificate: Certificate::new(X509::PEM(&cert))
-                            .map_err(|_| "client certificate")?,
-                        private_key: PrivateKey::new(X509::PEM(&key), None)
-                            .map_err(|_| "client key")?,
-                    })
+        fn certificate(
+            bytes: &MqttCertBytes,
+        ) -> Result<mbedtls_rs::Certificate<'static>, &'static str> {
+            use mbedtls_rs::{Certificate, X509};
+            match bytes {
+                MqttCertBytes::Pem(pem) => {
+                    let pem = pem_cstr(pem).ok_or("certificate isn't PEM text")?;
+                    Certificate::new(X509::PEM(&pem)).map_err(|_| "certificate")
                 }
-                None => None,
+                MqttCertBytes::Der(der) => {
+                    Certificate::new(X509::DER(der)).map_err(|_| "certificate")
+                }
+            }
+        }
+
+        fn private_key(bytes: &MqttCertBytes) -> Result<mbedtls_rs::PrivateKey, &'static str> {
+            use mbedtls_rs::{PrivateKey, X509};
+            match bytes {
+                MqttCertBytes::Pem(pem) => {
+                    let pem = pem_cstr(pem).ok_or("client key isn't PEM text")?;
+                    PrivateKey::new(X509::PEM(&pem), None).map_err(|_| "client key")
+                }
+                MqttCertBytes::Der(der) => {
+                    PrivateKey::new(X509::DER(der), None).map_err(|_| "client key")
+                }
+            }
+        }
+
+        /// The session config for a `mqtts://` broker: its certificate checked against
+        /// its trust, never without verification, and the device's certificate for mTLS.
+        pub(super) fn client_config<'a>(
+            broker: &MqttBroker,
+            inputs: &'a TlsInputs,
+        ) -> Result<mbedtls_rs::ClientSessionConfig<'a>, &'static str> {
+            use mbedtls_rs::{
+                AuthMode, Authentication, ClientSessionConfig, Credentials, VerifyCallback,
             };
-            // Lives for the whole boot, like the session config that points to it.
-            let server_name: &'static CStr = alloc::boxed::Box::leak(
-                CString::new(broker_host)
-                    .map_err(|_| "broker host")?
-                    .into_boxed_c_str(),
-            );
             let mut config = ClientSessionConfig::new();
-            config.ca_chain = Some(ca_chain);
-            config.creds = creds;
-            config.server_name = Some(server_name);
+            config.server_name = Some(inputs.server_name.as_c_str());
             config.auth_mode = AuthMode::Required;
-            let tls = mbedtls_rs::Tls::new(RNG.init(TlsRng)).map_err(|_| "TLS already started")?;
-            Ok(TlsSetup { tls, config })
+            match broker.trust.as_ref().ok_or("not a mqtts:// broker")? {
+                MqttTrust::PublicRoots => {
+                    config.verify_callback = Some(VerifyCallback {
+                        f: verify_public_roots,
+                        p_ctx: core::ptr::null_mut(),
+                    });
+                }
+                MqttTrust::Ca(ca) => config.ca_chain = Some(certificate(ca)?),
+                MqttTrust::PinnedKey(_) => {
+                    config.verify_callback = Some(VerifyCallback {
+                        f: verify_pinned_key,
+                        p_ctx: &inputs.pinned as *const [u8; 32] as *mut c_void,
+                    });
+                }
+            }
+            if let Some(client) = &broker.client {
+                config.authentication = Some(Authentication::Certificate(Credentials {
+                    certificate: certificate(&client.certificate)?,
+                    private_key: private_key(&client.private_key)?,
+                }));
+            }
+            Ok(config)
         }
     }
 
@@ -225,17 +374,18 @@ mod hardware {
 
     /// One session with the broker for the relay (docs/mqtt-relay.md in the contracts):
     /// connects with the device's client ID, subscribes to its device topics, then moves
-    /// secure channel frames both ways until an error, at which point it returns
-    /// `Err(())` so the caller reconnects. Nothing but frames is sent or accepted.
+    /// secure channel frames both ways until an error, at which point it returns why
+    /// (`MqttBrokerState.connection`) so the caller reconnects. Nothing but frames is sent
+    /// or accepted.
     ///
     /// It can be stuck for long in a write to a dead connection, so it doesn't watch the
     /// uplink itself: the driver does, with what `link` says, and drops it.
     async fn run_mqtt_session<N: embedded_io_async::Read + embedded_io_async::Write>(
         network: N,
-        username: &'static str,
-        password: &'static str,
+        username: &str,
+        password: &str,
         link: &SessionLink,
-    ) -> Result<(), ()> {
+    ) -> Status {
         use embassy_time::{Duration, Instant};
 
         let (Some(client_id), Some(filter)) = (
@@ -243,7 +393,7 @@ mod hardware {
             core_interface::relay_subscribe_filter(),
         ) else {
             log::warn!("MQTT: no device identity yet");
-            return Err(());
+            return Status::Connecting;
         };
 
         link.sent();
@@ -257,16 +407,17 @@ mod hardware {
                 .password(MqttBinary::from_slice_unchecked(password.as_bytes()));
         }
 
-        client
+        if let Err(e) = client
             .connect(
                 network,
                 &connect_opts,
                 Some(MqttString::from_str_unchecked(&client_id)),
             )
             .await
-            .map_err(|e| {
-                log::warn!("MQTT: connect failed: {:?}", e);
-            })?;
+        {
+            log::warn!("MQTT: connect failed: {:?}", e);
+            return connect_failure(&e);
+        }
 
         log::info!(
             "MQTT: connected as '{}', subscribing to '{}'",
@@ -275,12 +426,13 @@ mod hardware {
         );
 
         let topic_filter = TopicFilter::new_unchecked(MqttString::from_str_unchecked(&filter));
-        client
+        if let Err(e) = client
             .subscribe(topic_filter, SubscriptionOptions::new().at_least_once())
             .await
-            .map_err(|e| {
-                log::warn!("MQTT: subscribe failed: {:?}", e);
-            })?;
+        {
+            log::warn!("MQTT: subscribe failed: {:?}", e);
+            return Status::Unreachable;
+        }
 
         // The broker may refuse the subscription (its ACL) and keep the connection open.
         // A cancelled poll is fine here: the session ends.
@@ -305,26 +457,28 @@ mod hardware {
                 let _ = client.disconnect(&DisconnectOptions::new()).await;
                 // Retrying can't help until the broker's settings change: save mobile data.
                 // The caller waits 5 s more.
+                core_interface::set_mqtt_broker_connection(Status::Refused);
                 embassy_time::Timer::after(Duration::from_secs(55)).await;
-                return Err(());
+                return Status::Refused;
             }
             Ok(Err(e)) => {
                 log::warn!("MQTT: subscribe failed: {:?}", e);
-                return Err(());
+                return Status::Unreachable;
             }
             Err(_timeout) => {
                 log::warn!("MQTT: the broker didn't answer the subscription");
-                return Err(());
+                return Status::Unreachable;
             }
         }
 
         let Some(relay) = core_interface::relay_connect() else {
-            return Err(());
+            return Status::Connecting;
         };
         // Also when the driver drops the session.
         let _relay_end = RelayEnd(relay);
         link.received();
         link.ready.set(true);
+        core_interface::set_mqtt_broker_connection(Status::Connected);
         log::info!("MQTT: relay ready");
 
         let keepalive = Duration::from_secs(55);
@@ -356,16 +510,17 @@ mod hardware {
                     }
                     Err(e) => {
                         log::warn!("MQTT: publish failed: {:?}", e);
-                        return Err(());
+                        return Status::Unreachable;
                     }
                 }
             }
 
             if last_ping.elapsed() >= keepalive {
                 link.sent();
-                client.ping().await.map_err(|e| {
+                if let Err(e) = client.ping().await {
                     log::warn!("MQTT: ping failed: {:?}", e);
-                })?;
+                    return Status::Unreachable;
+                }
                 last_ping = Instant::now();
             }
 
@@ -398,7 +553,7 @@ mod hardware {
                     if !matches!(e, MqttError::Disconnect { .. }) {
                         client.abort().await;
                     }
-                    return Err(());
+                    return Status::Unreachable;
                 }
                 Ok(Ok(Event::Publish(p))) => {
                     // Never blocks on a downstream queue: the dispatcher answers
@@ -432,7 +587,7 @@ mod hardware {
                             }
                             Err(e) => {
                                 log::warn!("MQTT: publish failed: {:?}", e);
-                                return Err(());
+                                return Status::Unreachable;
                             }
                         }
                     }
@@ -479,6 +634,25 @@ mod hardware {
     impl Drop for RelayEnd {
         fn drop(&mut self) {
             core_interface::relay_disconnect(self.0);
+        }
+    }
+
+    /// Why the broker refused the connection, for the app.
+    fn connect_failure(e: &MqttError<'_>) -> Status {
+        match e {
+            MqttError::Disconnect {
+                reason: ReasonCode::BadUserNameOrPassword | ReasonCode::NotAuthorized,
+                ..
+            } => Status::LoginRefused,
+            MqttError::Disconnect { .. } => Status::Refused,
+            _ => Status::Unreachable,
+        }
+    }
+
+    /// Returns once the broker settings differ from `generation`.
+    async fn broker_changed_since(generation: u32) {
+        while core_interface::mqtt_broker_generation() == generation {
+            core_interface::mqtt_broker_changed().await;
         }
     }
 
@@ -593,38 +767,47 @@ mod hardware {
         }
     }
 
-    /// Public MQTT driver task. Waits for the network, resolves the broker, opens a TCP connection to the
-    /// broker, runs the session, and reconnects on any failure.
+    /// Gives `core-interface` the broker compiled in from `[network.mqtt]` (a development
+    /// default, empty `url` for none) and what the build supports: `tls_supported` with the
+    /// `mqtt-tls` feature, `tls_required` with LTE. Called from `main` before the driver
+    /// starts; the BLE task then restores the settings stored in flash.
+    pub fn set_mqtt_broker(
+        url: &str,
+        username: &str,
+        password: &str,
+        tls: Option<core_interface::MqttTls>,
+        tls_supported: bool,
+        tls_required: bool,
+    ) {
+        core_interface::set_mqtt_tls_support(tls_supported, tls_required);
+        if !url.is_empty() && !core_interface::set_builtin_mqtt_broker(url, username, password, tls)
+        {
+            log::error!(
+                "MQTT: the built-in broker URL '{}' is invalid, ignoring it",
+                url
+            );
+        }
+    }
+
+    /// Public MQTT driver task. Waits for the broker settings and the network, resolves the
+    /// broker, opens a TCP connection to it (TLS for `mqtts://`), runs the session, reports
+    /// how it went (`MqttBrokerState.connection`), and reconnects on any failure, or at once
+    /// when the settings change over BLE.
     ///
     /// `stack` is the preferred uplink (WiFi, or the build's only one). A build with WiFi
     /// and LTE passes the LTE stack as `fallback`: the relay runs on WiFi while the broker
     /// can be reached through it, on LTE otherwise (see `uplink.rs`).
     #[embassy_executor::task]
-    pub async fn mqtt_driver_task(
-        stack: &'static NetStack,
-        fallback: Option<&'static NetStack>,
-        broker_host: &'static str,
-        broker_port: u16,
-        username: &'static str,
-        password: &'static str,
-        tls: Option<MqttTls>,
-    ) {
-        use embassy_futures::select::{Either3, select3};
+    pub async fn mqtt_driver_task(stack: &'static NetStack, fallback: Option<&'static NetStack>) {
+        use embassy_futures::select::{Either4, select, select4};
         use embassy_time::{Duration, Instant, Timer};
 
-        #[cfg(not(feature = "mqtt-tls"))]
-        if tls.is_some() {
-            log::error!("MQTT: built without TLS (the mqtt-tls feature); MQTT stays off");
-            return;
-        }
         #[cfg(feature = "mqtt-tls")]
-        let tls = match tls.map(|t| tls::tls_setup(&t, broker_host)).transpose() {
-            Ok(tls) => tls,
+        let tls_lib = match tls::start() {
+            Ok(tls) => Some(tls),
             Err(e) => {
-                // A bad certificate won't fix itself: stay offline rather than fall
-                // back to plain TCP.
-                log::error!("MQTT: TLS settings rejected ({}); MQTT stays off", e);
-                return;
+                log::error!("MQTT: {}; mqtts:// is off", e);
+                None
             }
         };
 
@@ -634,13 +817,42 @@ mod hardware {
         let mut rx_buffer = [0u8; TCP_RX];
         let mut tx_buffer = [0u8; TCP_TX];
 
+        core_interface::mqtt_broker_ready().await;
         let mut wifi = WifiUplink::new();
         loop {
+            let generation = core_interface::mqtt_broker_generation();
+            let Some(broker) = core_interface::mqtt_broker() else {
+                log::info!("MQTT: no broker set, the relay is off");
+                core_interface::set_mqtt_broker_connection(Status::NotConfigured);
+                broker_changed_since(generation).await;
+                continue;
+            };
+            #[cfg(not(feature = "mqtt-tls"))]
+            if broker.tls() {
+                log::error!("MQTT: built without TLS (the mqtt-tls feature), can't use mqtts://");
+                core_interface::set_mqtt_broker_connection(Status::TlsFailed);
+                broker_changed_since(generation).await;
+                continue;
+            }
+            let host = broker.host.as_str();
+            let port = broker.port;
+
+            if !stack.is_config_up() && !fallback.is_some_and(|f| f.is_config_up()) {
+                core_interface::set_mqtt_broker_connection(Status::NoNetwork);
+            }
             let avoid_wifi = !wifi.may_try(Instant::now().as_millis());
-            let (uplink, on_fallback) = pick_uplink(stack, fallback, avoid_wifi).await;
+            let picked = select(
+                pick_uplink(stack, fallback, avoid_wifi),
+                broker_changed_since(generation),
+            )
+            .await;
+            let embassy_futures::select::Either::First((uplink, on_fallback)) = picked else {
+                continue;
+            };
             if fallback.is_some() {
                 log::info!("MQTT: using {}", if on_fallback { "LTE" } else { "WiFi" });
             }
+            core_interface::set_mqtt_broker_connection(Status::Connecting);
             let link = SessionLink::default();
 
             let session = async {
@@ -649,62 +861,128 @@ mod hardware {
                 // pings are the only traffic. TCP keepalives would cost more mobile data.
                 socket.set_timeout(Some(Duration::from_secs(90)));
 
-                log::info!("MQTT: connecting to {}:{}", broker_host, broker_port);
-                let connect = connect_broker(uplink, &mut socket, broker_host, broker_port);
-                if fallback.is_some() && !on_fallback {
-                    embassy_time::with_timeout(WIFI_CONNECT_TIMEOUT, connect)
-                        .await
-                        .map_err(|_| log::warn!("MQTT: the broker doesn't answer over WiFi"))??;
+                log::info!("MQTT: connecting to {}:{}", host, port);
+                let connect = connect_broker(uplink, &mut socket, host, port);
+                let connected = if fallback.is_some() && !on_fallback {
+                    match embassy_time::with_timeout(WIFI_CONNECT_TIMEOUT, connect).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            log::warn!("MQTT: the broker doesn't answer over WiFi");
+                            Err(())
+                        }
+                    }
                 } else {
-                    connect.await?;
+                    connect.await
+                };
+                if connected.is_err() {
+                    return Status::Unreachable;
                 }
 
+                if !broker.tls() {
+                    return run_mqtt_session(socket, &broker.username, &broker.password, &link)
+                        .await;
+                }
                 #[cfg(not(feature = "mqtt-tls"))]
-                let result = run_mqtt_session(socket, username, password, &link).await;
+                return Status::TlsFailed;
                 #[cfg(feature = "mqtt-tls")]
-                let result = match &tls {
-                    None => run_mqtt_session(socket, username, password, &link).await,
-                    Some(setup) => {
-                        let mut session = mbedtls_rs::Session::new(
-                            setup.tls.reference(),
-                            socket,
-                            &mbedtls_rs::SessionConfig::Client(setup.config.clone()),
-                        )
-                        .map_err(|e| log::warn!("MQTT: TLS session setup failed: {:?}", e))?;
-                        if let Err(e) = session.connect().await {
-                            log::warn!(
-                                "MQTT: TLS handshake failed: {:?} (verify flags {:#x})",
-                                e,
-                                session.tls_verification_details()
-                            );
-                            return Err(());
+                {
+                    let Some(tls_lib) = tls_lib.as_ref() else {
+                        return Status::TlsFailed;
+                    };
+                    // The session borrows these for its whole life.
+                    let inputs = match tls::TlsInputs::new(&broker) {
+                        Ok(inputs) => inputs,
+                        Err(e) => {
+                            log::warn!("MQTT: TLS settings rejected ({})", e);
+                            return Status::TlsFailed;
                         }
-                        log::info!(
-                            "MQTT: TLS established, {} B heap free",
-                            esp_alloc::HEAP.free()
+                    };
+                    let config = match tls::client_config(&broker, &inputs) {
+                        Ok(config) => config,
+                        Err(e) => {
+                            // Never falls back to plain TCP.
+                            log::warn!("MQTT: TLS settings rejected ({})", e);
+                            return Status::TlsFailed;
+                        }
+                    };
+                    let mut session = match mbedtls_rs::Session::new(
+                        tls_lib.reference(),
+                        socket,
+                        &mbedtls_rs::SessionConfig::Client(config),
+                    ) {
+                        Ok(session) => session,
+                        Err(e) => {
+                            log::warn!("MQTT: TLS session setup failed: {:?}", e);
+                            return Status::TlsFailed;
+                        }
+                    };
+                    // The lowest free heap during the handshake, sampled whenever it
+                    // waits for the broker: the C3 has little to spare.
+                    let min_free = Cell::new(esp_alloc::HEAP.free());
+                    let sample = async {
+                        loop {
+                            min_free.set(min_free.get().min(esp_alloc::HEAP.free()));
+                            Timer::after(Duration::from_millis(5)).await;
+                        }
+                    };
+                    let handshake = match select(session.connect(), sample).await {
+                        embassy_futures::select::Either::First(result) => result,
+                        embassy_futures::select::Either::Second(_) => unreachable!(),
+                    };
+                    if let Err(e) = handshake {
+                        let flags = session.tls_verification_details();
+                        log::warn!(
+                            "MQTT: TLS handshake failed: {:?} (verify flags {:#x}), {} B heap free at least",
+                            e,
+                            flags,
+                            min_free.get()
                         );
-                        run_mqtt_session(session, username, password, &link).await
+                        return if flags != 0 {
+                            Status::CertificateNotTrusted
+                        } else {
+                            Status::TlsFailed
+                        };
                     }
-                };
-                result
+                    log::info!(
+                        "MQTT: TLS established, {} B heap free ({} B at least during the handshake)",
+                        esp_alloc::HEAP.free(),
+                        min_free.get()
+                    );
+                    run_mqtt_session(session, &broker.username, &broker.password, &link).await
+                }
             };
             let wifi_back = async {
                 if on_fallback {
-                    watch_wifi(stack, &mut wifi, broker_host, broker_port).await;
+                    watch_wifi(stack, &mut wifi, host, port).await;
                 } else {
                     core::future::pending::<()>().await;
                 }
             };
             // Dropping the session is safe at any point: its connection goes with it.
-            let retry_now = match select3(session, watch_session(uplink, &link), wifi_back).await {
-                Either3::First(Ok(()) | Err(())) => false,
-                Either3::Second(reason) => {
+            let retry_now = match select4(
+                session,
+                watch_session(uplink, &link),
+                wifi_back,
+                broker_changed_since(generation),
+            )
+            .await
+            {
+                Either4::First(status) => {
+                    core_interface::set_mqtt_broker_connection(status);
+                    false
+                }
+                Either4::Second(reason) => {
                     log::warn!("MQTT: {}, reconnecting", reason);
+                    core_interface::set_mqtt_broker_connection(Status::Unreachable);
                     true
                 }
-                Either3::Third(()) => {
+                Either4::Third(()) => {
                     log::info!("MQTT: the broker answers over WiFi, moving the relay to it");
                     true
+                }
+                Either4::Fourth(()) => {
+                    log::info!("MQTT: broker settings changed, reconnecting");
+                    continue;
                 }
             };
 
@@ -724,7 +1002,12 @@ mod hardware {
             }
             if !retry_now {
                 log::info!("MQTT: session ended, reconnecting in 5s");
-                Timer::after(Duration::from_secs(5)).await;
+                // New settings don't wait.
+                let _ = select(
+                    Timer::after(Duration::from_secs(5)),
+                    broker_changed_since(generation),
+                )
+                .await;
             }
         }
     }

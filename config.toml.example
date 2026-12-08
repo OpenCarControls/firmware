@@ -56,6 +56,9 @@ controller_lease_ttl_s = 15
 # device_identity_file = "/tmp/opencar-device-identity.txt"
 # Where the clients' enrolled keys are kept (the ESP keeps them in flash).
 # client_keys_file = "/tmp/opencar-client-keys.txt"
+# Where the broker settings set over BLE are kept (the ESP keeps them in flash). Holds the
+# broker's password: written readable by its owner only.
+# mqtt_broker_file = "/tmp/opencar-mqtt-broker.txt"
 
 [hardware.pc.ble]
 device_name = "OpenCar"
@@ -118,11 +121,16 @@ mdns = true
 # The MQTT relay: any broker carries the app's end-to-end encrypted secure channel to the
 # device, so the broker never sees the state or the commands (docs/mqtt-relay.md). The
 # device's client ID and topics come from its device key ID: nothing to set per device.
+# The app sets the broker over BLE; this one is only a development default, used while
+# none is set there. Leave it empty for none.
 # mqtts:// is MQTT over TLS (port 8883 by default): the broker's certificate is checked
 # against ca_cert_file and its name. mqtt:// is plain TCP (port 1883): the password and
 # who talks to the device are visible on the network. TLS and broker authentication are
-# optional hardening.
+# optional hardening. A build with LTE needs mqtts:// (or none).
 broker_url = "mqtt://192.168.0.100:1883"
+# ESP: build TLS in, so a mqtts:// broker can be set over BLE (about 540 KB of flash).
+# Required with LTE; turn it off only on a WiFi build short of flash.
+tls_support = true
 
 # How the device authenticates to the broker:
 # - `none`: no credentials
