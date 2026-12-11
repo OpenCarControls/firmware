@@ -16,7 +16,7 @@ prost = { workspace = true }
 bytes = { workspace = true }
 portable-atomic = { workspace = true }
 # Hashes the car fingerprint for the read-write approval (no VIN stored in flash).
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 # The secure channel (docs/secure-channel.md in the contracts): the device identity key
 # and the client keys are X25519, the device key ID a BLAKE2s-256 hash.
 x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
