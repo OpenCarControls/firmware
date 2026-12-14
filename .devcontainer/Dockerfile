@@ -31,6 +31,8 @@ RUN cargo binstall -y espup espflash
 RUN cargo binstall -y probe-rs-tools
 
 # Xtensa toolchain (`+esp`), used by xtask for ESP32/ESP32-S3 builds.
-RUN espup install --export-file /home/vscode/export-esp.sh
+# Held at 1.97.0.0: the 1.100.0.0 Xtensa toolchain fails to link esp-hal 1.1
+# (see .github/actions/install-xtensa).
+RUN espup install --toolchain-version 1.97.0.0 --export-file /home/vscode/export-esp.sh
 
 RUN echo "source /home/vscode/export-esp.sh" >> ~/.bashrc

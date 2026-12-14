@@ -13,19 +13,14 @@ inputs:
 runs:
   using: composite
   steps:
-    # Pin the toolchain to the latest esp-rs/rust-build release, so the cache key
-    # changes when a new one comes out. If the lookup fails, install uncached.
+    # Pin the toolchain to a known-good esp-rs/rust-build release. The cache key
+    # follows it. 1.100.0.0 fails to link esp-hal 1.1 on Xtensa ("dangerous
+    # relocation: l32r: literal placed after use" in `__pre_init`), so stay on
+    # 1.97.0.0 until esp-hal or the toolchain fixes that.
     - name: Resolve the Xtensa toolchain version
       id: version
       shell: bash
-      run: |
-        set -uo pipefail
-        TAG=$(curl --fail --silent --show-error --retry 3 --retry-all-errors \
-            -H "Authorization: Bearer ${GITHUB_TOKEN:-}" \
-            https://api.github.com/repos/esp-rs/rust-build/releases/latest | jq -r .tag_name) || TAG=""
-        [ "$TAG" = null ] && TAG=""
-        echo "Latest rust-build release: ${TAG:-unknown}"
-        echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      run: echo "version=1.97.0.0" >> "$GITHUB_OUTPUT"
 
     # The toolchain directory holds rustc, its LLVM libraries and the Xtensa GCC;
     # the export file points PATH and LIBCLANG_PATH into it. Restoring both saves
