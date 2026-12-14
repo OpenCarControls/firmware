@@ -38,7 +38,7 @@ mod hardware {
         run_mcp2515_loop, run_twai_loop,
     };
 
-    pub use network::{NetStack, can_logger_task, init_wifi, mqtt_driver_task};
+    pub use network::{NetStack, can_logger_task, init_wifi, mqtt_driver_task, set_mqtt_broker};
 
     #[cfg(feature = "lan")]
     pub use super::lan::start_lan;
@@ -136,6 +136,9 @@ mod hardware {
                 | Some(core_interface::proto::system_command::Action::SubmitPhoneValidationCode(_))
                 | Some(core_interface::proto::system_command::Action::CancelPhoneValidation(_))
                 | Some(core_interface::proto::system_command::Action::EnrollClientKey(_))
+                | Some(core_interface::proto::system_command::Action::SetMqttBroker(_))
+                | Some(core_interface::proto::system_command::Action::ClearMqttBroker(_))
+                | Some(core_interface::proto::system_command::Action::SetMqttClientCertificate(_))
                 | None => {}
             }
         }

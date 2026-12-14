@@ -290,7 +290,8 @@ pub fn can_access_state() -> proto::CanAccessState {
 
 /// A BLE state update carrying only the system state with [`can_access_state`], the
 /// connected phone's [`crate::phone_access_state`], the device's
-/// identity for the secure channel (`identity.rs`) and its LAN address (`lan.rs`).
+/// identity for the secure channel (`identity.rs`), its LAN address (`lan.rs`) and its MQTT
+/// broker (`mqtt_broker.rs`).
 pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
@@ -302,6 +303,7 @@ pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
                     phone_access: crate::phone_trust::phone_access_state(timestamp_ms),
                     device_identity: crate::identity::device_identity(),
                     lan_address: crate::lan::lan_address(),
+                    mqtt_broker: Some(crate::mqtt_broker::mqtt_broker_state()),
                     ..Default::default()
                 }),
                 vehicle_state: None,
@@ -321,7 +323,11 @@ static LAST_PUBLISHED: Mutex<CriticalSectionRawMutex, RefCell<Option<(AccessStat
     Mutex::new(RefCell::new(None));
 
 /// What [`can_access_state_update`] carries, to tell whether it changed.
-type AccessStates = (proto::CanAccessState, Option<proto::PhoneAccessState>);
+type AccessStates = (
+    proto::CanAccessState,
+    Option<proto::PhoneAccessState>,
+    proto::MqttBrokerState,
+);
 
 /// Queues [`can_access_state_update`] on BLE if the state changed since the last one
 /// queued, or if that was [`CAN_ACCESS_REPEAT_MS`] or more ago. `try_send`: never blocks;
@@ -331,6 +337,7 @@ pub fn publish_can_access_state(timestamp_ms: u64) -> bool {
     let state = (
         can_access_state(),
         crate::phone_trust::phone_access_state(timestamp_ms),
+        crate::mqtt_broker::mqtt_broker_state(),
     );
     let due = LAST_PUBLISHED.lock(|last| match last.borrow().as_ref() {
         Some((sent, sent_at)) => {

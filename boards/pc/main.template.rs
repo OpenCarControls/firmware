@@ -16,6 +16,13 @@ async fn main(spawner: Spawner) {
     board_pc::start(&spawner);
     // After `start`, which sets the random source a new identity is made from.
     board_pc::restore_secure_keys(DEVICE_IDENTITY_FILE, CLIENT_KEYS_FILE);
+    board_pc::restore_mqtt_broker(
+        MQTT_BROKER_URL,
+        MQTT_USERNAME,
+        MQTT_PASSWORD,
+        MQTT_TLS,
+        MQTT_BROKER_FILE,
+    );
 {CAN_SPAWNS}{BLE_HTTP_SPAWN}{MQTT_DRIVER_SPAWN}{CAN_LOGGER_SPAWN}{LAN_SPAWN}    spawner.spawn({VEHICLE_CRATE_IDENT}::handle_basic_commands_task().unwrap());
     spawner.spawn({VEHICLE_CRATE_IDENT}::handle_advanced_commands_task().unwrap());
     spawner.spawn({VEHICLE_CRATE_IDENT}::state_update_task().unwrap());

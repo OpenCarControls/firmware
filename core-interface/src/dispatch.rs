@@ -249,6 +249,36 @@ fn handle_enroll_client_key(
     }
 }
 
+// ── MQTT broker ───────────────────────────────────────────────────────────────
+
+/// The broker settings commands (`mqtt_broker.rs`). BLE only, from a validated phone.
+fn handle_mqtt_broker(
+    source_device_id: &[u8],
+    action: &proto::system_command::Action,
+) -> SystemAnswer {
+    use crate::mqtt_broker::BrokerError;
+    use proto::system_command::Action;
+    let result = match action {
+        Action::SetMqttBroker(cmd) => crate::mqtt_broker::set_mqtt_broker(source_device_id, cmd),
+        Action::ClearMqttBroker(_) => crate::mqtt_broker::clear_mqtt_broker(source_device_id),
+        Action::SetMqttClientCertificate(cmd) => {
+            crate::mqtt_broker::set_mqtt_client_certificate(source_device_id, cmd)
+        }
+        _ => return Ok(None),
+    };
+    match result {
+        Ok(()) => Ok(None),
+        Err(e @ BrokerError::NotValidated) => Err(Refusal::not_validated(e.message())),
+        Err(e) => Err(Refusal {
+            status: proto::CommandStatusCode::Failed,
+            message: e.message(),
+            result: e
+                .refusal()
+                .map(proto::system_command_result::Result::MqttBrokerRefusal),
+        }),
+    }
+}
+
 fn validation_refusal((error, data): crate::validation::Refused) -> Refusal {
     Refusal {
         status: proto::CommandStatusCode::Failed,
@@ -449,6 +479,9 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///     with a `CommandResponse` carrying a `SystemCommandResult`
 ///   - `enroll_client_key` → handled here (`client_keys.rs`), from a validated phone only
 ///     (`REJECTED_NOT_VALIDATED` otherwise), answered with the device identity
+///   - `set_mqtt_broker` / `clear_mqtt_broker` / `set_mqtt_client_certificate` → handled
+///     here (`mqtt_broker.rs`), from a validated phone only, answered with a
+///     `MqttBrokerRefusal` when refused
 ///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
 ///     they would remove a validated phone and the sender isn't validated (answered with a
 ///     `REJECTED_NOT_VALIDATED` response)
@@ -554,6 +587,14 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
             }
             Some(proto::system_command::Action::EnrollClientKey(cmd)) => {
                 let result = handle_enroll_client_key(&source_device_id, &cmd);
+                send_system_command_response(msg.message_id, result).await;
+            }
+            Some(
+                action @ (proto::system_command::Action::SetMqttBroker(_)
+                | proto::system_command::Action::ClearMqttBroker(_)
+                | proto::system_command::Action::SetMqttClientCertificate(_)),
+            ) => {
+                let result = handle_mqtt_broker(&source_device_id, &action);
                 send_system_command_response(msg.message_id, result).await;
             }
             None => {}

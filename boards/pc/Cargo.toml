@@ -15,6 +15,10 @@ prost             = { workspace = true }
 log               = { workspace = true }
 # TLS for MQTT (mqtts://). ring instead of aws-lc-rs: it builds without cmake.
 rustls            = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The public roots for a broker with a certificate from a public authority
+# (MqttTrust::PublicRoots): Mozilla's set, compiled in.
+webpki-roots      = "1"
+embassy-futures   = { workspace = true }
 
 # Announces LAN direct over mDNS (docs/lan.md).
 mdns-sd           = { version = "0.22", default-features = false }

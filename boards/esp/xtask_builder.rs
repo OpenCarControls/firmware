@@ -1,6 +1,6 @@
 use crate::{
     Config, LAUNCH_NAME_PREFIX, RustAnalyzerConfig, TargetBuilder, escape_rust_string,
-    firmware_dir, load_transport_contract, parse_broker_url,
+    firmware_dir, load_transport_contract,
     validate_ble_transport_contract,
 };
 use serde::Deserialize;
@@ -87,6 +87,42 @@ fn mcu_to_target_arch(mcu: &str) -> &'static str {
         "esp32c3" => "riscv32imc-unknown-none-elf",
         "esp32c6" => "riscv32imac-unknown-none-elf",
         _ => unreachable!("Unsupported MCU: {}", mcu),
+    }
+}
+
+/// The oldest Rust that links a RISC-V (ESP32-C3/C6) build: `mbedtls-rs` needs `wcslen`,
+/// which `compiler_builtins` only has from 1.100. Xtensa builds use the `+esp` toolchain.
+const MIN_RISCV_RUST_MINOR: u32 = 100;
+
+/// The minor version in `rustc --version` output (`rustc 1.100.0 (…)`), if it reads.
+fn rustc_minor(version: &str) -> Option<u32> {
+    let number = version.split_whitespace().nth(1)?;
+    let mut parts = number.split(['.', '-']);
+    if parts.next()? != "1" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+/// Stops a RISC-V build early with a clear message when the active Rust is too old,
+/// instead of a `wcslen` link error. Run in `.app_build`, so a toolchain override there
+/// counts. Says nothing when the version can't be read.
+fn check_riscv_rust() {
+    let Ok(output) = Command::new("rustc").arg("--version").current_dir(".app_build").output()
+    else {
+        return;
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    if let Some(minor) = rustc_minor(&version)
+        && minor < MIN_RISCV_RUST_MINOR
+    {
+        eprintln!(
+            "\u{274c} {} is too old for RISC-V ESP builds: they need Rust 1.{} or newer \
+             (run `rustup update stable`).",
+            version.trim(),
+            MIN_RISCV_RUST_MINOR
+        );
+        exit(1);
     }
 }
 
@@ -208,16 +244,39 @@ fn mqtt_driver_spawn_code(uplink: Uplink) -> String {
     let fallback = if uplink == Uplink::Both { "Some(lte_stack)" } else { "None" };
     format!(
         "    spawner\n\
-         \x20       .spawn(board_esp::mqtt_driver_task(\n\
-         \x20           net_stack,\n\
-         \x20           {fallback},\n\
-         \x20           MQTT_BROKER_HOST,\n\
-         \x20           MQTT_BROKER_PORT,\n\
-         \x20           MQTT_USERNAME,\n\
-         \x20           MQTT_PASSWORD,\n\
-         \x20           MQTT_TLS,\n\
-         \x20       ).unwrap());\n"
+         \x20       .spawn(board_esp::mqtt_driver_task(net_stack, {fallback}).unwrap());\n"
     )
+}
+
+/// Whether the build has TLS for MQTT (the `mqtt-tls` feature): every build with an
+/// uplink, since the broker is set at runtime over BLE, unless `tls_support` turns it off.
+/// A build with LTE needs it, and refuses a `mqtt://` built-in broker: over the internet
+/// plain MQTT shows the broker's password and who talks to the device (docs/mqtt-relay.md).
+fn esp_mqtt_tls(
+    security: &crate::MqttSecurity,
+    broker_url: &str,
+    tls_support: bool,
+    uplink: Uplink,
+) -> Result<bool, String> {
+    if uplink == Uplink::None {
+        return Ok(false);
+    }
+    let tls_broker = matches!(security, crate::MqttSecurity::Tls { .. });
+    if uplink.has_lte() {
+        if !tls_support {
+            return Err("[network.mqtt].tls_support = false: a build with LTE needs TLS".into());
+        }
+        if !broker_url.is_empty() && !tls_broker {
+            return Err(format!(
+                "[network.mqtt].broker_url = \"{broker_url}\": a build with LTE needs a mqtts:// \
+                 broker (or none, to set it over BLE)"
+            ));
+        }
+    }
+    if tls_broker && !tls_support {
+        return Err("[network.mqtt].broker_url is mqtts:// but tls_support = false".into());
+    }
+    Ok(tls_support)
 }
 
 /// Checks `[network.lte]` with the rules the firmware applies to what it sends the modem.
@@ -306,6 +365,8 @@ impl Builder {
 
         if target_arch.starts_with("xtensa") {
             cmd.arg("+esp");
+        } else if cargo_cmd == "build" || cargo_cmd == "run" {
+            check_riscv_rust();
         }
 
         cmd.arg(cargo_cmd)
@@ -570,8 +631,29 @@ impl TargetBuilder for Builder {
         let mqtt_security = crate::checked_mqtt_security(config);
         // LAN direct runs on the WiFi stack, also in a build that joins LTE too.
         let lan_enabled = lan_on_uplink(config.network.lan.enabled, config.network.wifi.enabled);
+        let lte = &config.network.lte;
+        let uplink = select_uplink(
+            config.network.wifi.enabled,
+            lte.enabled,
+            esp_hw.modem.is_some(),
+            config.network.can_logger.enabled,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("\u{274c} {e}");
+            exit(1);
+        });
+        let mqtt_tls_built_in = esp_mqtt_tls(
+            &mqtt_security,
+            &config.network.mqtt.broker_url,
+            config.network.mqtt.tls_support,
+            uplink,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("\u{274c} {e}");
+            exit(1);
+        });
         let mut board_features = vec!["\"hardware\""];
-        if matches!(mqtt_security, crate::MqttSecurity::Tls { .. }) {
+        if mqtt_tls_built_in {
             board_features.push("\"mqtt-tls\"");
         }
         if lan_enabled {
@@ -619,7 +701,6 @@ impl TargetBuilder for Builder {
             crate::mqtt_security_code(&config.network.mqtt, &mqtt_security);
 
         // Generate network constants and WiFi/MQTT driver spawn
-        let (broker_host, broker_port) = parse_broker_url(&config.network.mqtt.broker_url);
 
         let ble_device_name = esp_hw
             .ble
@@ -628,17 +709,6 @@ impl TargetBuilder for Builder {
             .unwrap_or(transport.ble.service.name.as_str());
         let ble_device_name = escape_rust_string(ble_device_name);
 
-        let lte = &config.network.lte;
-        let uplink = select_uplink(
-            config.network.wifi.enabled,
-            lte.enabled,
-            esp_hw.modem.is_some(),
-            config.network.can_logger.enabled,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("\u{274c} {e}");
-            exit(1);
-        });
         let wifi_enabled = uplink.has_wifi();
         if config.network.lan.enabled && !lan_enabled {
             println!(
@@ -657,7 +727,6 @@ impl TargetBuilder for Builder {
         };
         let wifi_ssid = escape_rust_string(wifi_ssid);
         let wifi_password = escape_rust_string(config.network.wifi.password.as_deref().unwrap_or(""));
-        let broker_host = escape_rust_string(&broker_host);
 
         let ble_constants = format!(
             "const BLE_DEVICE_NAME_BASE: &str = \"{ble_name}\";\n\
@@ -716,14 +785,12 @@ impl TargetBuilder for Builder {
         let network_constants = if uplink != Uplink::None {
             format!(
                 "{uplink}\
-                 const MQTT_BROKER_HOST: &str = \"{host}\";\n\
-                 const MQTT_BROKER_PORT: u16 = {port};\n\
+                 const MQTT_BROKER_URL: &str = \"{url}\";\n\
                  const MQTT_USERNAME: &str = \"{user}\";\n\
                  const MQTT_PASSWORD: &str = \"{pass}\";\n\
                  {ble}",
                 uplink = uplink_constants,
-                host = broker_host,
-                port = broker_port,
+                url = escape_rust_string(&config.network.mqtt.broker_url),
                 user = mqtt_username,
                 pass = mqtt_password,
                 ble = ble_constants,
@@ -765,7 +832,12 @@ impl TargetBuilder for Builder {
         ).to_string();
 
         let mqtt_driver_spawn = if uplink != Uplink::None {
-            mqtt_driver_spawn_code(uplink)
+            format!(
+                "    board_esp::set_mqtt_broker(MQTT_BROKER_URL, MQTT_USERNAME, MQTT_PASSWORD, MQTT_TLS, {tls}, {lte});\n{spawn}",
+                tls = mqtt_tls_built_in,
+                lte = uplink.has_lte(),
+                spawn = mqtt_driver_spawn_code(uplink),
+            )
         } else {
             "    // No uplink (WiFi and LTE disabled): MQTT driver not spawned.\n".to_string()
         };
@@ -1157,9 +1229,35 @@ mod lte_tests {
     #[test]
     fn relay_prefers_wifi_and_falls_back_to_lte() {
         let both = mqtt_driver_spawn_code(Uplink::Both);
-        assert!(both.contains("            net_stack,\n            Some(lte_stack),\n"));
+        assert!(both.contains("mqtt_driver_task(net_stack, Some(lte_stack))"));
         for single in [Uplink::Wifi, Uplink::Lte] {
-            assert!(mqtt_driver_spawn_code(single).contains("            net_stack,\n            None,\n"));
+            assert!(mqtt_driver_spawn_code(single).contains("mqtt_driver_task(net_stack, None)"));
+        }
+    }
+
+    #[test]
+    fn tls_is_built_in_unless_turned_off_and_lte_needs_it() {
+        use crate::MqttSecurity;
+        let plain = MqttSecurity::Plain;
+        let tls = MqttSecurity::Tls {
+            ca: "certs/ca.pem".into(),
+            client: None,
+        };
+        // Set over BLE: TLS in every build with an uplink.
+        assert_eq!(esp_mqtt_tls(&plain, "", true, Uplink::Wifi), Ok(true));
+        assert_eq!(esp_mqtt_tls(&plain, "", true, Uplink::None), Ok(false));
+        assert_eq!(esp_mqtt_tls(&plain, "", false, Uplink::Wifi), Ok(false));
+        assert_eq!(
+            esp_mqtt_tls(&plain, "mqtt://10.0.0.2", false, Uplink::Wifi),
+            Ok(false)
+        );
+        assert!(esp_mqtt_tls(&tls, "mqtts://b.example", false, Uplink::Wifi).is_err());
+        // LTE needs TLS, and refuses a plain built-in broker.
+        for uplink in [Uplink::Lte, Uplink::Both] {
+            assert_eq!(esp_mqtt_tls(&plain, "", true, uplink), Ok(true));
+            assert_eq!(esp_mqtt_tls(&tls, "mqtts://b.example", true, uplink), Ok(true));
+            assert!(esp_mqtt_tls(&plain, "mqtt://b.example", true, uplink).is_err());
+            assert!(esp_mqtt_tls(&plain, "", false, uplink).is_err());
         }
     }
 
@@ -1250,5 +1348,18 @@ mod lte_tests {
         let esp: EspConfig = profile["hardware"]["esp"].clone().try_into().unwrap();
         assert_eq!(esp.mcu, "esp32s3");
         assert!(lte_init_code(esp.modem.as_ref().unwrap(), "net_stack").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod rust_version_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_rust_minor_version() {
+        assert_eq!(rustc_minor("rustc 1.100.0 (abc 2026-12-01)"), Some(100));
+        assert_eq!(rustc_minor("rustc 1.99.0 (abc 2026-10-01)"), Some(99));
+        assert_eq!(rustc_minor("rustc 1.92.0-nightly (esp)"), Some(92));
+        assert_eq!(rustc_minor("not rustc"), None);
     }
 }

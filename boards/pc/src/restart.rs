@@ -7,6 +7,7 @@ pub(crate) fn flush_and_restart() {
     crate::can_approval::flush_pending_approval();
     crate::phone_validations::flush_pending_validations();
     crate::secure_keys::flush_pending_client_keys();
+    crate::mqtt_broker_store::flush_pending_mqtt_broker();
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
