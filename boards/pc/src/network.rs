@@ -564,12 +564,14 @@ pub async fn mqtt_driver_task() {
             log::info!("MQTT: no broker set, the relay is off");
             core_interface::set_mqtt_broker_connection(Status::NotConfigured);
             broker_changed_since(generation).await;
+            core_interface::mqtt_broker_settled().await;
             continue;
         };
         core_interface::set_mqtt_broker_connection(Status::Connecting);
         let ended = select(connect_and_run(&broker), broker_changed_since(generation)).await;
         let Either::First(status) = ended else {
             log::info!("MQTT: broker settings changed, reconnecting");
+            core_interface::mqtt_broker_settled().await;
             continue;
         };
         core_interface::set_mqtt_broker_connection(status);

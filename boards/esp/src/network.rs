@@ -138,6 +138,7 @@ mod hardware {
         use alloc::ffi::CString;
         use core::ffi::{c_int, c_void};
 
+        use super::Status;
         use core_interface::{MqttBroker, MqttCertBytes, MqttTrust};
         use mbedtls_rs::sys;
 
@@ -168,6 +169,46 @@ mod hardware {
             use static_cell::StaticCell;
             static RNG: StaticCell<TlsRng> = StaticCell::new();
             mbedtls_rs::Tls::new(RNG.init(TlsRng)).map_err(|_| "TLS already started")
+        }
+
+        /// `MBEDTLS_ERR_SSL_ALLOC_FAILED`: no memory for a buffer.
+        const ALLOC_FAILED: i32 = -0x7f00;
+
+        /// The broker status for a failed TLS session setup or handshake, from its error
+        /// and the certificate verification flags.
+        pub(super) fn failure_status(error: &mbedtls_rs::SessionError, flags: u32) -> Status {
+            match error {
+                mbedtls_rs::SessionError::MbedTls(e) if e.code() == ALLOC_FAILED => {
+                    Status::OutOfMemory
+                }
+                _ if flags != 0 => Status::CertificateNotTrusted,
+                _ => Status::TlsFailed,
+            }
+        }
+
+        /// The largest block the heap can hand out now, to 256 B (up to 32 KB). Found by
+        /// trying, since the allocator doesn't track it: only for the log.
+        pub(super) fn largest_free_block() -> usize {
+            use core::alloc::Layout;
+            const STEP: usize = 256;
+            let (mut low, mut high) = (0usize, 32 * 1024 / STEP);
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                let Ok(layout) = Layout::from_size_align(mid * STEP, 4) else {
+                    break;
+                };
+                // SAFETY: the layout has a non-zero size, and the block is freed at once
+                // with the same layout.
+                let block = unsafe { alloc::alloc::alloc(layout) };
+                if block.is_null() {
+                    high = mid - 1;
+                } else {
+                    // SAFETY: allocated just above with this layout.
+                    unsafe { alloc::alloc::dealloc(block, layout) };
+                    low = mid;
+                }
+            }
+            low * STEP
         }
 
         /// The public roots the firmware ships with (`MqttTrust::PublicRoots`, see
@@ -813,18 +854,24 @@ mod hardware {
 
         const TCP_RX: usize = 4096;
         const TCP_TX: usize = 4096;
+        /// Handshakes in a row without the memory for TLS after which the device restarts,
+        /// since a fragmented heap doesn't recover by itself.
+        const OUT_OF_MEMORY_RESTART: u8 = 3;
 
         let mut rx_buffer = [0u8; TCP_RX];
         let mut tx_buffer = [0u8; TCP_TX];
 
         core_interface::mqtt_broker_ready().await;
         let mut wifi = WifiUplink::new();
+        // TLS handshakes in a row that had no memory (`OUT_OF_MEMORY_RESTART`).
+        let mut out_of_memory: u8 = 0;
         loop {
             let generation = core_interface::mqtt_broker_generation();
             let Some(broker) = core_interface::mqtt_broker() else {
                 log::info!("MQTT: no broker set, the relay is off");
                 core_interface::set_mqtt_broker_connection(Status::NotConfigured);
                 broker_changed_since(generation).await;
+                core_interface::mqtt_broker_settled().await;
                 continue;
             };
             #[cfg(not(feature = "mqtt-tls"))]
@@ -912,41 +959,32 @@ mod hardware {
                     ) {
                         Ok(session) => session,
                         Err(e) => {
-                            log::warn!("MQTT: TLS session setup failed: {:?}", e);
-                            return Status::TlsFailed;
+                            log::warn!(
+                                "MQTT: TLS session setup failed: {:?}, {} B heap free, {} B in one block",
+                                e,
+                                esp_alloc::HEAP.free(),
+                                tls::largest_free_block()
+                            );
+                            return tls::failure_status(&e, 0);
                         }
                     };
-                    // The lowest free heap during the handshake, sampled whenever it
-                    // waits for the broker: the C3 has little to spare.
-                    let min_free = Cell::new(esp_alloc::HEAP.free());
-                    let sample = async {
-                        loop {
-                            min_free.set(min_free.get().min(esp_alloc::HEAP.free()));
-                            Timer::after(Duration::from_millis(5)).await;
-                        }
-                    };
-                    let handshake = match select(session.connect(), sample).await {
-                        embassy_futures::select::Either::First(result) => result,
-                        embassy_futures::select::Either::Second(_) => unreachable!(),
-                    };
-                    if let Err(e) = handshake {
+                    if let Err(e) = session.connect().await {
                         let flags = session.tls_verification_details();
+                        // MbedTLS needs its record buffers in one piece each: a heap with
+                        // enough free in total can still be too fragmented for them.
                         log::warn!(
-                            "MQTT: TLS handshake failed: {:?} (verify flags {:#x}), {} B heap free at least",
+                            "MQTT: TLS handshake failed: {:?} (verify flags {:#x}), {} B heap free, {} B in one block",
                             e,
                             flags,
-                            min_free.get()
+                            esp_alloc::HEAP.free(),
+                            tls::largest_free_block()
                         );
-                        return if flags != 0 {
-                            Status::CertificateNotTrusted
-                        } else {
-                            Status::TlsFailed
-                        };
+                        return tls::failure_status(&e, flags);
                     }
                     log::info!(
-                        "MQTT: TLS established, {} B heap free ({} B at least during the handshake)",
+                        "MQTT: TLS established, {} B heap free, {} B in one block",
                         esp_alloc::HEAP.free(),
-                        min_free.get()
+                        tls::largest_free_block()
                     );
                     run_mqtt_session(session, &broker.username, &broker.password, &link).await
                 }
@@ -969,6 +1007,21 @@ mod hardware {
             {
                 Either4::First(status) => {
                     core_interface::set_mqtt_broker_connection(status);
+                    if status == Status::OutOfMemory && !link.ready.get() {
+                        out_of_memory += 1;
+                        if out_of_memory >= OUT_OF_MEMORY_RESTART {
+                            // Seen on the C3: once the heap is fragmented, every later
+                            // handshake fails until a reset, whichever the broker.
+                            log::error!(
+                                "MQTT: no memory for TLS {} times in a row, restarting",
+                                out_of_memory
+                            );
+                            let _ = crate::ble::bond_ops::BOND_OPS
+                                .try_send(crate::ble::bond_ops::BondOp::Restart);
+                        }
+                    } else {
+                        out_of_memory = 0;
+                    }
                     false
                 }
                 Either4::Second(reason) => {
@@ -982,6 +1035,7 @@ mod hardware {
                 }
                 Either4::Fourth(()) => {
                     log::info!("MQTT: broker settings changed, reconnecting");
+                    core_interface::mqtt_broker_settled().await;
                     continue;
                 }
             };

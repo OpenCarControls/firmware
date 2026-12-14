@@ -15,7 +15,7 @@ Embedded Rust firmware for an open-source car hardware controller. Runs on ESP32
 
 ## 📋 Prerequisites
 
-- **Rust** (stable toolchain) — `rustup` recommended
+- **Rust** (stable toolchain, 1.100 or newer for RISC-V ESP chips such as the ESP32-C3) — `rustup` recommended
 - **ESP target** (ESP32 only): the `esp` toolchain from [esp-rs](https://github.com/esp-rs/rust-build), installed via `espup`
 - **On-hardware tests / flashing** (ESP32 only): `probe-rs` and `espflash` — both pre-installed in the dev container
 

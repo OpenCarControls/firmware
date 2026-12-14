@@ -223,6 +223,29 @@ pub async fn mqtt_broker_changed() {
     CHANGED.wait().await
 }
 
+/// How long new settings must stay unchanged before the driver reconnects to them. One
+/// save in the app is two commands (the broker, then its client certificate), and a
+/// handshake begun between them would only be dropped.
+pub const MQTT_BROKER_SETTLE: embassy_time::Duration = embassy_time::Duration::from_millis(1500);
+
+/// Waits until [`mqtt_broker`] has stayed the same for [`MQTT_BROKER_SETTLE`]. For the
+/// driver, after a change.
+pub async fn mqtt_broker_settled() {
+    use embassy_futures::select::{Either, select};
+    loop {
+        let generation = mqtt_broker_generation();
+        let changed = async {
+            while mqtt_broker_generation() == generation {
+                mqtt_broker_changed().await;
+            }
+        };
+        let quiet = embassy_time::Timer::after(MQTT_BROKER_SETTLE);
+        if let Either::First(()) = select(quiet, changed).await {
+            return;
+        }
+    }
+}
+
 /// Waits until the board restored the stored settings ([`restore_mqtt_broker`]), so the
 /// driver doesn't connect to the built-in broker first.
 pub async fn mqtt_broker_ready() {

@@ -90,6 +90,42 @@ fn mcu_to_target_arch(mcu: &str) -> &'static str {
     }
 }
 
+/// The oldest Rust that links a RISC-V (ESP32-C3/C6) build: `mbedtls-rs` needs `wcslen`,
+/// which `compiler_builtins` only has from 1.100. Xtensa builds use the `+esp` toolchain.
+const MIN_RISCV_RUST_MINOR: u32 = 100;
+
+/// The minor version in `rustc --version` output (`rustc 1.100.0 (…)`), if it reads.
+fn rustc_minor(version: &str) -> Option<u32> {
+    let number = version.split_whitespace().nth(1)?;
+    let mut parts = number.split(['.', '-']);
+    if parts.next()? != "1" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+/// Stops a RISC-V build early with a clear message when the active Rust is too old,
+/// instead of a `wcslen` link error. Run in `.app_build`, so a toolchain override there
+/// counts. Says nothing when the version can't be read.
+fn check_riscv_rust() {
+    let Ok(output) = Command::new("rustc").arg("--version").current_dir(".app_build").output()
+    else {
+        return;
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    if let Some(minor) = rustc_minor(&version)
+        && minor < MIN_RISCV_RUST_MINOR
+    {
+        eprintln!(
+            "\u{274c} {} is too old for RISC-V ESP builds: they need Rust 1.{} or newer \
+             (run `rustup update stable`).",
+            version.trim(),
+            MIN_RISCV_RUST_MINOR
+        );
+        exit(1);
+    }
+}
+
 /// A cellular modem on a UART (`[hardware.esp.modem]`): how it is wired. The SIM
 /// settings are in `[network.lte]`. See docs/lte.md.
 #[derive(Deserialize)]
@@ -329,6 +365,8 @@ impl Builder {
 
         if target_arch.starts_with("xtensa") {
             cmd.arg("+esp");
+        } else if cargo_cmd == "build" || cargo_cmd == "run" {
+            check_riscv_rust();
         }
 
         cmd.arg(cargo_cmd)
@@ -1310,5 +1348,18 @@ mod lte_tests {
         let esp: EspConfig = profile["hardware"]["esp"].clone().try_into().unwrap();
         assert_eq!(esp.mcu, "esp32s3");
         assert!(lte_init_code(esp.modem.as_ref().unwrap(), "net_stack").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod rust_version_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_rust_minor_version() {
+        assert_eq!(rustc_minor("rustc 1.100.0 (abc 2026-12-01)"), Some(100));
+        assert_eq!(rustc_minor("rustc 1.99.0 (abc 2026-10-01)"), Some(99));
+        assert_eq!(rustc_minor("rustc 1.92.0-nightly (esp)"), Some(92));
+        assert_eq!(rustc_minor("not rustc"), None);
     }
 }
