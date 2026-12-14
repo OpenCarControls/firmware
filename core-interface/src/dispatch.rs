@@ -55,6 +55,9 @@ async fn send_not_controller_response(transport: Transport, message_id: u64) {
         transport,
         proto::DeviceToApp {
             timestamp_ms: embassy_time::Instant::now().as_millis(),
+            wall_clock_ms: crate::wall_clock::wall_clock_ms_at(
+                embassy_time::Instant::now().as_millis(),
+            ),
             platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
             payload: Some(proto::device_to_app::Payload::CommandResponse(
                 proto::CommandResponse {
@@ -101,8 +104,19 @@ impl Refusal {
 /// What a system command handled here answers: its data on success.
 type SystemAnswer = Result<Option<proto::system_command_result::Result>, Refusal>;
 
-/// Answers a system command handled here (the CAN read-write policy, phone trust).
+/// Answers a system command handled here (the CAN read-write policy, phone trust) over
+/// BLE.
 async fn send_system_command_response(message_id: u64, answer: SystemAnswer) {
+    send_system_command_response_on(Transport::Ble, message_id, answer).await;
+}
+
+/// Answers a system command on `transport`: BLE, or the secure channel session that
+/// carried it (`GetStateKeyCommand` only).
+async fn send_system_command_response_on(
+    transport: Transport,
+    message_id: u64,
+    answer: SystemAnswer,
+) {
     let (success, error_message, status_code, result) = match answer {
         Ok(result) => (true, String::new(), proto::CommandStatusCode::Ok, result),
         Err(refusal) => (
@@ -113,9 +127,12 @@ async fn send_system_command_response(message_id: u64, answer: SystemAnswer) {
         ),
     };
     send_to(
-        Transport::Ble,
+        transport,
         proto::DeviceToApp {
             timestamp_ms: embassy_time::Instant::now().as_millis(),
+            wall_clock_ms: crate::wall_clock::wall_clock_ms_at(
+                embassy_time::Instant::now().as_millis(),
+            ),
             platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
             payload: Some(proto::device_to_app::Payload::CommandResponse(
                 proto::CommandResponse {
@@ -249,6 +266,22 @@ fn handle_enroll_client_key(
     }
 }
 
+// ── State key ─────────────────────────────────────────────────────────────────
+
+/// Gives an enrolled client the state key of the sealed retained state
+/// (`sealed_state.rs`). `client_id` is the stamped one: the BLE phone, or the session's
+/// client.
+fn handle_get_state_key(client_id: &[u8]) -> SystemAnswer {
+    if !crate::client_keys::is_client_key_enrolled(client_id) {
+        return Err(Refusal::not_validated(
+            "command rejected: only a phone with a remote key enrolled can get the state key",
+        ));
+    }
+    crate::sealed_state::state_key_answer()
+        .map(|key| Some(proto::system_command_result::Result::StateKey(key)))
+        .ok_or_else(|| Refusal::failed("command failed: the device has no state key yet"))
+}
+
 // ── MQTT broker ───────────────────────────────────────────────────────────────
 
 /// The broker settings commands (`mqtt_broker.rs`). BLE only, from a validated phone.
@@ -332,6 +365,9 @@ fn read_only_rejection(message_id: u64) -> Option<proto::DeviceToApp> {
     let reason = crate::can_access::can_read_only_reason()?;
     Some(proto::DeviceToApp {
         timestamp_ms: embassy_time::Instant::now().as_millis(),
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(
+            embassy_time::Instant::now().as_millis(),
+        ),
         platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
         payload: Some(proto::device_to_app::Payload::CommandResponse(
             proto::CommandResponse {
@@ -352,6 +388,9 @@ fn read_only_rejection(message_id: u64) -> Option<proto::DeviceToApp> {
 fn needs_bluetooth_rejection(message_id: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms: embassy_time::Instant::now().as_millis(),
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(
+            embassy_time::Instant::now().as_millis(),
+        ),
         platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
         payload: Some(proto::device_to_app::Payload::CommandResponse(
             proto::CommandResponse {
@@ -372,6 +411,9 @@ fn needs_bluetooth_rejection(message_id: u64) -> proto::DeviceToApp {
 fn not_validated_rejection(message_id: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms: embassy_time::Instant::now().as_millis(),
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(
+            embassy_time::Instant::now().as_millis(),
+        ),
         platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
         payload: Some(proto::device_to_app::Payload::CommandResponse(
             proto::CommandResponse {
@@ -482,6 +524,8 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///   - `set_mqtt_broker` / `clear_mqtt_broker` / `set_mqtt_client_certificate` → handled
 ///     here (`mqtt_broker.rs`), from a validated phone only, answered with a
 ///     `MqttBrokerRefusal` when refused
+///   - `get_state_key` → handled here (`sealed_state.rs`), from a phone with a client key
+///     enrolled (`REJECTED_NOT_VALIDATED` otherwise), answered with the state key
 ///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
 ///     they would remove a validated phone and the sender isn't validated (answered with a
 ///     `REJECTED_NOT_VALIDATED` response)
@@ -597,6 +641,10 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 let result = handle_mqtt_broker(&source_device_id, &action);
                 send_system_command_response(msg.message_id, result).await;
             }
+            Some(proto::system_command::Action::GetStateKey(_)) => {
+                let result = handle_get_state_key(&source_device_id);
+                send_system_command_response(msg.message_id, result).await;
+            }
             None => {}
         },
         Some(proto::app_to_device::Payload::BasicCommandBytes(bytes)) => {
@@ -645,6 +693,8 @@ pub async fn process_ble_commands_task() {
 ///   (`Transport::Secure`).
 /// - `advanced_command_bytes` → refused with `REJECTED_UNAVAILABLE`: they need Bluetooth.
 /// - `system_command` → dropped: system commands need physical presence, so BLE only.
+///   Except `get_state_key`, answered through the session with the state key: it only
+///   opens the basic state the session already gets (docs/sealed-state.md).
 /// - `heartbeat` → nothing (any frame already keeps the session alive).
 ///
 /// Messages with a mismatched `platform_id` are dropped, and so are commands whose
@@ -659,6 +709,17 @@ pub async fn handle_secure_message(
         return;
     }
     let transport = Transport::Secure(session);
+    if let Some(proto::app_to_device::Payload::SystemCommand(proto::SystemCommand {
+        action: Some(proto::system_command::Action::GetStateKey(_)),
+    })) = &msg.payload
+    {
+        if is_duplicate_command(&msg.source_device_id, msg.message_id) {
+            return;
+        }
+        let answer = handle_get_state_key(&msg.source_device_id);
+        send_system_command_response_on(transport, msg.message_id, answer).await;
+        return;
+    }
     let kind = match &msg.payload {
         Some(proto::app_to_device::Payload::BasicCommandBytes(_)) => VehicleCommand::Basic,
         Some(proto::app_to_device::Payload::AdvancedCommandBytes(_)) => VehicleCommand::Advanced,

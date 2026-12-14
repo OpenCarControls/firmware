@@ -202,7 +202,13 @@ async fn mqtt_session<S: std::io::Read + std::io::Write>(
                     break;
                 };
                 let topic = TopicName::new_unchecked(MqttString::from_str_unchecked(&frame.topic));
-                let pub_opts = PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                let mut pub_opts =
+                    PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                // Only the sealed retained state, which the broker keeps for clients that
+                // connect later (docs/sealed-state.md in the contracts).
+                if frame.retain {
+                    pub_opts = pub_opts.retain();
+                }
                 match client
                     .publish(&pub_opts, Bytes::Borrowed(frame.frame.as_slice()))
                     .await

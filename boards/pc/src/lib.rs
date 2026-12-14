@@ -33,7 +33,20 @@ pub fn start(spawner: &embassy_executor::Spawner) {
     spawner.spawn(client_keys_store_task().unwrap());
     spawner.spawn(mqtt_broker_store_task().unwrap());
     core_interface::set_random_source(fill_random);
+    set_wall_clock_from_system();
     spawner.spawn(system_command_task().unwrap());
+}
+
+/// The PC knows the time: its system clock (kept by NTP). Stamps `wall_clock_ms` and lets
+/// the relay publish the sealed state.
+fn set_wall_clock_from_system() {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if !core_interface::set_wall_clock(unix_ms, embassy_time::Instant::now().as_millis()) {
+        log::warn!("Wall clock: the system clock isn't set, the sealed state stays off");
+    }
 }
 
 /// The validation codes' random source: the kernel's CSPRNG.
@@ -137,6 +150,7 @@ pub async fn system_command_task() {
             | Some(core_interface::proto::system_command::Action::SetMqttBroker(_))
             | Some(core_interface::proto::system_command::Action::ClearMqttBroker(_))
             | Some(core_interface::proto::system_command::Action::SetMqttClientCertificate(_))
+            | Some(core_interface::proto::system_command::Action::GetStateKey(_))
             | None => {}
         }
     }

@@ -17,6 +17,7 @@ fn main() -> Result<()> {
     generate_lan_constants()?;
     generate_relay_constants()?;
     generate_broker_settings_constants()?;
+    generate_sealed_state_constants()?;
 
     Ok(())
 }
@@ -541,6 +542,75 @@ fn generate_broker_settings_constants() -> Result<()> {
             int("max_ca_certificate_bytes"),
             int("max_client_certificate_bytes"),
             int("max_client_private_key_bytes"),
+        ),
+    )
+}
+
+/// `[sealed_state]` and the state topic of `[mqtt]`: the sealed retained state
+/// (docs/sealed-state.md in the contracts).
+fn generate_sealed_state_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let sealed = transport
+        .get("sealed_state")
+        .expect("transport.toml is missing [sealed_state]; update the contracts submodule");
+    let int = |key: &str| {
+        sealed
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer sealed_state.{key}"))
+    };
+    let mqtt = &transport["mqtt"];
+    let topic = mqtt
+        .get("state_topic_template")
+        .and_then(|v| v.as_str())
+        .expect("transport.toml is missing string mqtt.state_topic_template");
+    assert!(
+        topic.matches('{').count() == 1 && topic.contains("{device_key_id}"),
+        "transport.toml mqtt.state_topic_template layout changed; update core_interface::sealed_state"
+    );
+    assert!(
+        mqtt.get("state_qos").and_then(|v| v.as_integer()) == Some(1)
+            && mqtt.get("state_retain").and_then(|v| v.as_bool()) == Some(true),
+        "transport.toml mqtt.state_qos or mqtt.state_retain changed; update the boards' MQTT drivers"
+    );
+    let frame_type = transport["secure_channel"]
+        .get("frame_type_sealed_state")
+        .and_then(|v| v.as_integer())
+        .expect("transport.toml is missing integer secure_channel.frame_type_sealed_state");
+    // The layout the code builds by hand: XChaCha20-Poly1305 with its usual sizes.
+    assert!(
+        sealed.get("aead").and_then(|v| v.as_str()) == Some("XChaCha20-Poly1305")
+            && int("key_bytes") == 32
+            && int("epoch_bytes") == 4
+            && int("nonce_bytes") == 24
+            && int("tag_bytes") == 16,
+        "transport.toml [sealed_state] frame layout changed; update core_interface::sealed_state"
+    );
+    let max_plaintext = int("max_plaintext_bytes");
+    let min_interval = int("min_interval_seconds");
+    let refresh = int("refresh_seconds");
+    assert!(
+        min_interval > 0 && refresh > min_interval && max_plaintext > 0,
+        "transport.toml [sealed_state] timing out of range"
+    );
+
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("sealed_state.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// The retained state topic template (`{{device_key_id}}`).\n\
+             pub const SEALED_STATE_TOPIC_TEMPLATE: &str = {topic:?};\n\
+             /// Frame byte 0 of a sealed state.\n\
+             pub const FRAME_SEALED_STATE: u8 = {frame_type};\n\
+             /// Largest plaintext of a sealed state.\n\
+             pub const SEALED_STATE_MAX_PLAINTEXT_BYTES: usize = {max_plaintext};\n\
+             /// A changed basic state is published at most this often.\n\
+             pub const SEALED_STATE_MIN_INTERVAL_MS: u64 = {min_interval} * 1_000;\n\
+             /// The state is published again at least this often while unchanged.\n\
+             pub const SEALED_STATE_REFRESH_MS: u64 = {refresh} * 1_000;\n"
         ),
     )
 }

@@ -141,6 +141,7 @@ pub async fn route_single_response(
 ) {
     let msg = proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::PLATFORM_ID.load(Ordering::Relaxed),
         payload: Some(proto::device_to_app::Payload::CommandResponse(response)),
     };
@@ -151,7 +152,8 @@ pub async fn route_single_response(
 /// `DeviceToApp(command_response)` to BLE or a secure channel session based on the
 /// transport tag.
 ///
-/// `timestamp_ms` reflects device uptime. SNTP wall-clock sync is future work.
+/// `timestamp_ms` is the device uptime; `wall_clock_ms` the Unix time once the board set
+/// the wall clock (`wall_clock.rs`).
 #[embassy_executor::task]
 pub async fn route_responses_task() {
     let receiver = CMD_RESP_CHANNEL.receiver();
@@ -173,6 +175,7 @@ pub fn ble_state_update(
 ) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id,
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {
@@ -232,7 +235,8 @@ pub async fn publish_single_state(payload: VehicleStatePayload, timestamp_ms: u6
 /// Reads `VehicleStatePayload` from `VEHICLE_STATE_CHANNEL` and publishes
 /// each update with [`publish_single_state`].
 ///
-/// `timestamp_ms` reflects device uptime. SNTP wall-clock sync is future work.
+/// `timestamp_ms` is the device uptime; `wall_clock_ms` the Unix time once the board set
+/// the wall clock (`wall_clock.rs`).
 #[embassy_executor::task]
 pub async fn publish_state_task() {
     let receiver = VEHICLE_STATE_CHANNEL.receiver();

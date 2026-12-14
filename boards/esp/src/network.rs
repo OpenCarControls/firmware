@@ -39,12 +39,12 @@ mod hardware {
     };
 
     // 1 socket for the MQTT TCP connection + 1 to check the broker over WiFi while the
-    // relay runs on LTE + 1 for the SavvyCAN CAN logger + 1 for DNS + 2 for smoltcp
-    // internals (DHCP, ARP), and LAN direct's when it is built in.
+    // relay runs on LTE + 1 for the SavvyCAN CAN logger + 1 for DNS + 1 for SNTP + 2 for
+    // smoltcp internals (DHCP, ARP), and LAN direct's when it is built in.
     #[cfg(not(feature = "lan"))]
-    pub(crate) const NET_RESOURCES_SOCKETS: usize = 6;
+    pub(crate) const NET_RESOURCES_SOCKETS: usize = 7;
     #[cfg(feature = "lan")]
-    pub(crate) const NET_RESOURCES_SOCKETS: usize = 6 + crate::lan::LAN_SOCKETS;
+    pub(crate) const NET_RESOURCES_SOCKETS: usize = 7 + crate::lan::LAN_SOCKETS;
 
     /// A network stack, over WiFi (`init_wifi`) or LTE (`init_lte`).
     pub type NetStack = Stack<'static>;
@@ -126,6 +126,8 @@ mod hardware {
 
         spawner.spawn(net_task(runner).unwrap());
         spawner.spawn(wifi_connection_task(controller, ssid, password).unwrap());
+        // The wall clock, for the sealed retained state (docs/mqtt-relay.md).
+        spawner.spawn(crate::sntp::sntp_task(*stack_ref).unwrap());
 
         stack_ref
     }
@@ -580,7 +582,13 @@ mod hardware {
                     break;
                 };
                 let topic = TopicName::new_unchecked(MqttString::from_str_unchecked(&frame.topic));
-                let pub_opts = PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                let mut pub_opts =
+                    PublicationOptions::new(TopicReference::Name(topic)).at_least_once();
+                // Only the sealed retained state, which the broker keeps for clients that
+                // connect later (docs/sealed-state.md in the contracts).
+                if frame.retain {
+                    pub_opts = pub_opts.retain();
+                }
                 link.sent();
                 match client
                     .publish(&pub_opts, Bytes::Borrowed(frame.frame.as_slice()))

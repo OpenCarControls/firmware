@@ -423,6 +423,7 @@ fn responses_are_sealed_for_the_session_only() {
     let (session, _) = message(client.send(&basic(OWNER)));
     let msg = proto::DeviceToApp {
         timestamp_ms: 7,
+        wall_clock_ms: None,
         platform_id: PLATFORM_ID,
         payload: None,
     };
@@ -441,6 +442,7 @@ fn responses_are_sealed_for_the_session_only() {
     // Too large for one frame.
     let huge = proto::DeviceToApp {
         timestamp_ms: 0,
+        wall_clock_ms: None,
         platform_id: PLATFORM_ID,
         payload: Some(proto::device_to_app::Payload::CommandResponse(
             proto::CommandResponse {

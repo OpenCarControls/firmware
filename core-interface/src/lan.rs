@@ -248,6 +248,11 @@ pub fn set_lan_address(address: Option<&str>) {
     }
 }
 
+/// The system state changed for every session (the state key's epoch): send it again.
+pub(crate) fn notify_system() {
+    for_each_open(|slot| slot.system_due = true);
+}
+
 /// The device's LAN address, as the board reported it.
 pub fn lan_address() -> Option<String> {
     LAN_ADDRESS.lock(|current| current.borrow().clone())
@@ -261,9 +266,13 @@ fn system_state_for(client_id: &[u8], now_ms: u64) -> Option<proto::SystemState>
             client_id, now_ms,
         ),
         lan_address: lan_address(),
+        state_key_epoch: crate::sealed_state::state_key_epoch(),
         ..Default::default()
     };
-    (state.command_availability.is_some() || state.lan_address.is_some()).then_some(state)
+    (state.command_availability.is_some()
+        || state.lan_address.is_some()
+        || state.state_key_epoch.is_some())
+    .then_some(state)
 }
 
 /// `msg` without its advanced state: the LAN gets the basic state only, like the relay.
@@ -279,6 +288,7 @@ fn basic_only(mut msg: proto::DeviceToApp) -> proto::DeviceToApp {
 fn system_update(timestamp_ms: u64, state: proto::SystemState) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::platform_id(),
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {

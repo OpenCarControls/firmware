@@ -29,11 +29,13 @@ mod phone_trust;
 mod relay;
 mod requirements;
 mod routing;
+mod sealed_state;
 mod secure_channel;
 #[cfg(debug_assertions)]
 mod simulation;
 mod types;
 mod validation;
+mod wall_clock;
 
 pub mod ble;
 
@@ -143,8 +145,8 @@ pub use requirements::{
 // Secure channel keys (the device identity, the clients' keys)
 pub use client_keys::{
     MAX_CLIENT_LABEL_BYTES, client_for_key, client_key_label, client_keys_to_store,
-    encode_client_keys, is_client_key_enrolled, reset_client_keys_for_tests, restore_client_keys,
-    try_take_client_keys_to_store,
+    encode_client_keys, has_client_keys, is_client_key_enrolled, reset_client_keys_for_tests,
+    restore_client_keys, try_take_client_keys_to_store,
 };
 pub use identity::{
     DEVICE_IDENTITY_STORED_BYTES, DEVICE_KEY_ID_BYTES, device_identity, device_key_id,
@@ -177,6 +179,20 @@ pub use relay::{
     relay_client_id, relay_client_key_id_from_topic, relay_connect, relay_disconnect,
     relay_is_connected, relay_receive_frame, relay_session_count, relay_subscribe_filter,
     relay_try_next_frame, relay_wait, reset_relay_for_tests,
+};
+
+// Sealed retained state (the last-known state on the relay's broker, and its key)
+pub use sealed_state::{
+    FRAME_SEALED_STATE, SEALED_STATE_MAX_PLAINTEXT_BYTES, SEALED_STATE_MIN_FRAME_BYTES,
+    SEALED_STATE_MIN_INTERVAL_MS, SEALED_STATE_NONCE_BYTES, SEALED_STATE_REFRESH_MS,
+    SEALED_STATE_TOPIC_TEMPLATE, STATE_KEY_BYTES, open_state_frame, reset_state_key_for_tests,
+    seal_state_frame, sealed_state_topic, state_key_epoch,
+};
+
+// Wall clock (SNTP, the cellular network's time)
+pub use wall_clock::{
+    WALL_CLOCK_MIN_UNIX_MS, has_wall_clock, reset_wall_clock_for_tests, set_wall_clock,
+    wall_clock_ms_at,
 };
 
 // LAN direct (the secure channel over TCP on the local network, UDP discovery)

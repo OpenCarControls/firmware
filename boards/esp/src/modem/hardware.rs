@@ -440,6 +440,8 @@ async fn bring_up(
     // Echo off, numeric error codes. Neither is required, so their result is ignored.
     let _ = command(at, "ATE0", 1000, |_| {}).await;
     let _ = command(at, "AT+CMEE=1", 1000, |_| {}).await;
+    // The network's time, for the wall clock (read once registered).
+    let _ = command(at, at::NETWORK_TIME_UPDATE, 1000, |_| {}).await;
 
     unlock_sim(at, settings, pin_refused).await?;
 
@@ -451,6 +453,7 @@ async fn bring_up(
     }
 
     wait_registered(at, t).await?;
+    read_network_time(at).await;
 
     match command(at, at::DIAL_PPP, t.dial_timeout_ms, |_| {}).await {
         Some(Final::Connect) => Ok(()),
@@ -563,6 +566,30 @@ async fn wait_registered(at: &mut Channel, t: &ModemTimings) -> Result<(), Bring
         t.registration_timeout_ms / 1000
     );
     Err(BringUpError::Retry)
+}
+
+/// Sets the wall clock from the modem's clock, which the network sets once registered
+/// (NITZ). Some networks don't send the time: the modem then keeps its default date,
+/// which the wall clock refuses, and the device stays without the time on LTE.
+async fn read_network_time(at: &mut Channel) {
+    let mut unix_ms = None;
+    let _ = command(at, at::READ_CLOCK, 2000, |line| {
+        if let Some(ms) = at::parse_cclk_unix_ms(line) {
+            unix_ms = Some(ms);
+        }
+    })
+    .await;
+    let Some(unix_ms) = unix_ms else {
+        return;
+    };
+    let first = !core_interface::has_wall_clock();
+    if core_interface::set_wall_clock(unix_ms, Instant::now().as_millis()) {
+        if first {
+            log::info!("Wall clock: set from the cellular network");
+        }
+    } else {
+        log::warn!("Wall clock: the network didn't give the modem the time");
+    }
 }
 
 /// Gets back to command mode after PPP: the `+++` escape (guarded by a second of

@@ -179,6 +179,7 @@ pub fn can_bus_health() -> alloc::collections::BTreeMap<u32, proto::CanBusHealth
 pub fn can_bus_health_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::platform_id(),
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {
