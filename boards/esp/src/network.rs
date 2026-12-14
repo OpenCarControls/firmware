@@ -139,6 +139,7 @@ mod hardware {
         use core::ffi::{c_int, c_void};
 
         use super::Status;
+        use core::sync::atomic::{AtomicBool, Ordering};
         use core_interface::{MqttBroker, MqttCertBytes, MqttTrust};
         use mbedtls_rs::sys;
 
@@ -176,7 +177,14 @@ mod hardware {
 
         /// The broker status for a failed TLS session setup or handshake, from its error
         /// and the certificate verification flags.
+        ///
+        /// Any allocation that failed since `begin_handshake` makes it `OutOfMemory`, whatever
+        /// MbedTLS reports: out of memory while it copies the broker's chain shows up as an
+        /// untrusted certificate (verify flags 0x8), not as `ALLOC_FAILED`.
         pub(super) fn failure_status(error: &mbedtls_rs::SessionError, flags: u32) -> Status {
+            if ALLOCATION_FAILED.load(Ordering::Relaxed) {
+                return Status::OutOfMemory;
+            }
             match error {
                 mbedtls_rs::SessionError::MbedTls(e) if e.code() == ALLOC_FAILED => {
                     Status::OutOfMemory
@@ -186,11 +194,44 @@ mod hardware {
             }
         }
 
+        /// Set by the allocator hook below when an allocation fails, in any task. Cleared
+        /// by `begin_handshake`. (A plain flag: the C3 has no atomic read-modify-write.)
+        static ALLOCATION_FAILED: AtomicBool = AtomicBool::new(false);
+
+        /// Call before setting up a TLS session, so `failure_status` sees only the
+        /// allocations that failed during it.
+        pub(super) fn begin_handshake() {
+            ALLOCATION_FAILED.store(false, Ordering::Relaxed);
+        }
+
+        /// esp-alloc's `alloc-hooks`: called after every allocation, with a null `ptr`
+        /// when it failed.
+        #[unsafe(no_mangle)]
+        fn _esp_alloc_alloc(
+            _heap: &esp_alloc::EspHeap,
+            _caps: esp_alloc::export::enumset::EnumSet<esp_alloc::MemoryCapability>,
+            ptr: usize,
+            _size: usize,
+        ) {
+            if ptr == 0 {
+                ALLOCATION_FAILED.store(true, Ordering::Relaxed);
+            }
+        }
+
+        /// esp-alloc's `alloc-hooks`: called before every deallocation. Nothing to do.
+        #[unsafe(no_mangle)]
+        fn _esp_alloc_dealloc(_heap: &esp_alloc::EspHeap, _ptr: usize, _size: usize) {}
+
         /// The largest block the heap can hand out now, to 256 B (up to 32 KB). Found by
         /// trying, since the allocator doesn't track it: only for the log.
+        ///
+        /// It calls the heap directly and passes each block through `black_box`: LLVM may
+        /// drop an unused `alloc`/`dealloc` pair and treat it as a success. Its own failed
+        /// tries don't count as running out of memory.
         pub(super) fn largest_free_block() -> usize {
-            use core::alloc::Layout;
+            use core::alloc::{GlobalAlloc, Layout};
             const STEP: usize = 256;
+            let failed_before = ALLOCATION_FAILED.load(Ordering::Relaxed);
             let (mut low, mut high) = (0usize, 32 * 1024 / STEP);
             while low < high {
                 let mid = (low + high).div_ceil(2);
@@ -199,15 +240,16 @@ mod hardware {
                 };
                 // SAFETY: the layout has a non-zero size, and the block is freed at once
                 // with the same layout.
-                let block = unsafe { alloc::alloc::alloc(layout) };
+                let block = core::hint::black_box(unsafe { esp_alloc::HEAP.alloc(layout) });
                 if block.is_null() {
                     high = mid - 1;
                 } else {
                     // SAFETY: allocated just above with this layout.
-                    unsafe { alloc::alloc::dealloc(block, layout) };
+                    unsafe { esp_alloc::HEAP.dealloc(block, layout) };
                     low = mid;
                 }
             }
+            ALLOCATION_FAILED.store(failed_before, Ordering::Relaxed);
             low * STEP
         }
 
@@ -952,6 +994,7 @@ mod hardware {
                             return Status::TlsFailed;
                         }
                     };
+                    tls::begin_handshake();
                     let mut session = match mbedtls_rs::Session::new(
                         tls_lib.reference(),
                         socket,
@@ -959,27 +1002,31 @@ mod hardware {
                     ) {
                         Ok(session) => session,
                         Err(e) => {
+                            let status = tls::failure_status(&e, 0);
                             log::warn!(
-                                "MQTT: TLS session setup failed: {:?}, {} B heap free, {} B in one block",
+                                "MQTT: TLS session setup failed: {:?} ({:?}), {} B heap free, {} B in one block",
                                 e,
+                                status,
                                 esp_alloc::HEAP.free(),
                                 tls::largest_free_block()
                             );
-                            return tls::failure_status(&e, 0);
+                            return status;
                         }
                     };
                     if let Err(e) = session.connect().await {
                         let flags = session.tls_verification_details();
+                        let status = tls::failure_status(&e, flags);
                         // MbedTLS needs its record buffers in one piece each: a heap with
                         // enough free in total can still be too fragmented for them.
                         log::warn!(
-                            "MQTT: TLS handshake failed: {:?} (verify flags {:#x}), {} B heap free, {} B in one block",
+                            "MQTT: TLS handshake failed: {:?} (verify flags {:#x}, {:?}), {} B heap free, {} B in one block",
                             e,
                             flags,
+                            status,
                             esp_alloc::HEAP.free(),
                             tls::largest_free_block()
                         );
-                        return tls::failure_status(&e, flags);
+                        return status;
                     }
                     log::info!(
                         "MQTT: TLS established, {} B heap free, {} B in one block",

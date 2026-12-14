@@ -41,6 +41,8 @@ mqtt-tls = [
     "dep:mbedtls-rs",
     "dep:rand_core_010",
     "dep:esp-alloc",
+    # Tells the TLS code when an allocation failed (boards/esp/src/network.rs, `tls`).
+    "esp-alloc/alloc-hooks",
 ]
 
 # LAN direct (docs/lan.md): TCP connections, UDP discovery and mDNS on the WiFi stack.
@@ -133,8 +135,9 @@ rand_core_010 = { package = "rand_core", version = "0.10", default-features = fa
 # profile and no chip feature, so no C toolchain needed). 0.4 for its certificate verify
 # callback: the pinned broker key and the public roots kept in flash.
 mbedtls-rs = { version = "=0.4.0", default-features = false, features = ["tls", "log"], optional = true }
-# Only for logging the free heap (after the TLS handshake, on LAN connections). Same
-# version xtask injects.
+# For logging the free heap (TLS handshakes, LAN connections) and, with `mqtt-tls`, its
+# allocation hook, which tells a TLS handshake that ran out of memory. Same version xtask
+# injects.
 esp-alloc = { version = "0.10.0", optional = true }
 
 # Versions for crates injected into generated .app_build / .app_test_build by xtask.
