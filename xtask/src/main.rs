@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use std::env;
 use std::fs;
-use std::path::Path;
 use std::process::{Command, exit};
 
 // ==========================================
@@ -112,6 +111,7 @@ fn merge_toml(base: &mut toml::Value, override_val: &toml::Value) {
 
 #[derive(Deserialize)]
 pub struct NetworkConfig {
+    #[serde(default)]
     pub mqtt: MqttConfig,
     #[serde(default)]
     pub wifi: WifiConfig,
@@ -215,36 +215,32 @@ fn wifi_enabled_default() -> bool {
     true
 }
 
+/// `[network.mqtt]`. The broker itself is never compiled in: a validated phone sets it
+/// over BLE (docs/mqtt-relay.md).
 #[derive(Deserialize)]
 pub struct MqttConfig {
-    /// The built-in broker, a development default used while no broker is set over BLE
-    /// (docs/mqtt-relay.md). Empty for none.
-    #[serde(default)]
-    pub broker_url: String,
     /// ESP: build TLS in (`mqtts://`, about 540 KB of flash), so a `mqtts://` broker can be
     /// set over BLE. Required with LTE.
     #[serde(default = "tls_support_default")]
     pub tls_support: bool,
-    /// No longer used: the device's MQTT client ID is its device key ID
-    /// (docs/mqtt-relay.md in the contracts). Only read to warn about it.
-    pub client_id: Option<String>,
-    #[serde(default = "auth_mode_default")]
-    pub auth_mode: String,
-    // Used for mTLS
-    pub ca_cert_file: Option<String>,
-    pub client_cert_file: Option<String>,
-    pub client_key_file: Option<String>,
-    // Used for basic auth
-    pub username: Option<String>,
-    pub password: Option<String>,
+    /// Keys that are no longer used, only read to warn about them: the built-in broker
+    /// (`broker_url`, `auth_mode`, `username`, `password`, `ca_cert_file`,
+    /// `client_cert_file`, `client_key_file`) and `client_id`.
+    #[serde(flatten)]
+    pub removed: std::collections::BTreeMap<String, toml::Value>,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            tls_support: tls_support_default(),
+            removed: Default::default(),
+        }
+    }
 }
 
 fn tls_support_default() -> bool {
     true
-}
-
-fn auth_mode_default() -> String {
-    "basic".to_string()
 }
 
 #[derive(Deserialize)]
@@ -432,175 +428,27 @@ pub fn generate_fd_bus_declarations(buses: &[VehicleCanBus], bus_count: usize) -
         .collect()
 }
 
-/// How the device secures its connection to the broker, from `[network.mqtt]`. The relay's
-/// frames are end-to-end encrypted either way: this only protects the broker password and
-/// hides who talks to the device from the network (docs/mqtt-relay.md in the contracts).
-#[derive(Debug, PartialEq)]
-pub enum MqttSecurity {
-    /// `mqtt://`: plain TCP. The broker password and the topics travel unencrypted.
-    Plain,
-    /// `mqtts://`: TLS, the broker verified against `ca`. With `client` (`auth_mode =
-    /// "mtls"`) the device also presents its certificate and key.
-    Tls {
-        ca: String,
-        client: Option<(String, String)>,
-    },
-}
-
-/// Checks the MQTT security settings. `file_exists` gets each certificate path as
-/// written in config.toml (relative to the firmware directory, or absolute).
-pub fn mqtt_security(
-    mqtt: &MqttConfig,
-    file_exists: impl Fn(&str) -> bool,
-) -> Result<MqttSecurity, String> {
-    let tls = mqtt.broker_url.starts_with("mqtts://");
-    let mtls = match mqtt.auth_mode.as_str() {
-        "none" | "basic" => false,
-        "mtls" => true,
-        other => {
-            return Err(format!(
-                "[network.mqtt].auth_mode must be \"none\", \"basic\" or \"mtls\", got \"{other}\""
-            ));
-        }
-    };
-    if !tls {
-        if mtls {
-            return Err(
-                "[network.mqtt].auth_mode = \"mtls\" needs a mqtts:// broker_url".to_string(),
-            );
-        }
-        return Ok(MqttSecurity::Plain);
-    }
-    let file = |value: &Option<String>, key: &str| -> Result<String, String> {
-        let path = value.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
-            format!("[network.mqtt].{key} is required with a mqtts:// broker_url")
-        })?;
-        if !file_exists(path) {
-            return Err(format!("[network.mqtt].{key}: {path} not found"));
-        }
-        Ok(path.to_string())
-    };
-    let ca = file(&mqtt.ca_cert_file, "ca_cert_file")?;
-    let client = if mtls {
-        Some((
-            file(&mqtt.client_cert_file, "client_cert_file")?,
-            file(&mqtt.client_key_file, "client_key_file")?,
-        ))
-    } else {
-        None
-    };
-    Ok(MqttSecurity::Tls { ca, client })
-}
-
-/// The generated `MQTT_TLS` constant (`Option<core_interface::MqttTls>`), and the
-/// username and password to send. `none` and mTLS send none: with mTLS the broker takes
-/// the device's identity from its certificate.
-pub fn mqtt_security_code(mqtt: &MqttConfig, security: &MqttSecurity) -> (String, String, String) {
-    // Paths are relative to the generated `.app_build/src/main.rs`, hence `../../`.
-    let include = |path: &str| {
-        let path = if Path::new(path).is_absolute() {
-            path.to_string()
-        } else {
-            format!("../../{path}")
-        };
-        format!("include_bytes!(\"{}\")", escape_rust_string(&path))
-    };
-    let basic = mqtt.auth_mode == "basic";
-    let user = || escape_rust_string(mqtt.username.as_deref().filter(|_| basic).unwrap_or(""));
-    let pass = || escape_rust_string(mqtt.password.as_deref().filter(|_| basic).unwrap_or(""));
-    match security {
-        MqttSecurity::Plain => (
-            "#[allow(dead_code)]\nconst MQTT_TLS: Option<core_interface::MqttTls> = None;"
-                .to_string(),
-            user(),
-            pass(),
-        ),
-        MqttSecurity::Tls { ca, client } => {
-            let client_code = match client {
-                Some((cert, key)) => format!(
-                    "Some(core_interface::MqttClientCert {{\n\
-                     \x20       cert_pem: {},\n\
-                     \x20       key_pem: {},\n\
-                     \x20   }})",
-                    include(cert),
-                    include(key)
-                ),
-                None => "None".to_string(),
-            };
-            let code = format!(
-                "#[allow(dead_code)]\n\
-                 const MQTT_TLS: Option<core_interface::MqttTls> = Some(core_interface::MqttTls {{\n\
-                 \x20   ca_pem: {},\n\
-                 \x20   client: {},\n\
-                 }});",
-                include(ca),
-                client_code
-            );
-            if client.is_some() {
-                (code, String::new(), String::new())
+/// Warns about `[network.mqtt]` keys that are no longer used. The broker is set over BLE
+/// only: the built-in broker and mTLS were removed (docs/mqtt-relay.md).
+pub fn warn_removed_mqtt_keys(config: &Config) {
+    let removed = removed_mqtt_keys(&config.network.mqtt);
+    if !removed.is_empty() {
+        eprintln!(
+            "\u{26a0}\u{fe0f}  [network.mqtt] {} no longer used: the broker is set from the app \
+             over Bluetooth, and nothing about it is compiled in. Remove {} from config.toml.",
+            if removed.len() == 1 {
+                "key is"
             } else {
-                (code, user(), pass())
-            }
-        }
+                "keys are"
+            },
+            removed.join(", ")
+        );
     }
 }
 
-/// `mqtt_security` against the files on disk, exiting on an error.
-pub fn checked_mqtt_security(config: &Config) -> MqttSecurity {
-    let mqtt = &config.network.mqtt;
-    let security = mqtt_security(mqtt, |p| Path::new(p).is_file()).unwrap_or_else(|e| {
-        eprintln!("\u{274c} {e}");
-        exit(1);
-    });
-    if mqtt.client_id.is_some() {
-        eprintln!(
-            "\u{26a0}\u{fe0f}  [network.mqtt].client_id is no longer used: the device connects with its \
-             device key ID. Remove it from config.toml."
-        );
-    }
-    if !mqtt.broker_url.is_empty() {
-        // Exits on a malformed URL.
-        let _ = parse_broker_url(&mqtt.broker_url);
-    }
-    if security == MqttSecurity::Plain && !mqtt.broker_url.is_empty() {
-        eprintln!(
-            "\u{2139}\u{fe0f}  MQTT uses plain TCP ({}): the car's state and commands stay end-to-end \
-             encrypted, but the broker password and who talks to the device are visible on the \
-             network. Use mqtts:// for a broker outside your own network (docs/mqtt-relay.md).",
-            mqtt.broker_url
-        );
-    }
-    security
-}
-
-/// Strips the scheme from a broker URL and returns `(host, port)` as strings.
-/// Falls back to port 1883 for `mqtt://` and 8883 for `mqtts://`.
-pub fn parse_broker_url(url: &str) -> (String, u16) {
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("mqtts://") {
-        ("mqtts", r)
-    } else if let Some(r) = url.strip_prefix("mqtt://") {
-        ("mqtt", r)
-    } else {
-        eprintln!(
-            "broker_url must start with mqtt:// or mqtts://, got: {}",
-            url
-        );
-        std::process::exit(1);
-    };
-    let default_port: u16 = if scheme == "mqtts" { 8883 } else { 1883 };
-    // strip any path component
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    if let Some(colon) = host_port.rfind(':') {
-        let host = &host_port[..colon];
-        let port_str = &host_port[colon + 1..];
-        let port = port_str.parse::<u16>().unwrap_or_else(|_| {
-            eprintln!("Invalid port in broker_url: {}", port_str);
-            std::process::exit(1);
-        });
-        (host.to_string(), port)
-    } else {
-        (host_port.to_string(), default_port)
-    }
+/// The keys of `[network.mqtt]` that are no longer used, sorted.
+pub fn removed_mqtt_keys(mqtt: &MqttConfig) -> Vec<String> {
+    mqtt.removed.keys().cloned().collect()
 }
 
 pub fn load_transport_contract() -> TransportConfig {
@@ -1218,119 +1066,28 @@ mod can_bus_tests {
 }
 
 #[cfg(test)]
-mod mqtt_security_tests {
+mod mqtt_config_tests {
     use super::*;
 
-    fn mqtt(url: &str, auth: &str) -> MqttConfig {
-        MqttConfig {
-            broker_url: url.into(),
-            tls_support: true,
-            client_id: None,
-            auth_mode: auth.into(),
-            ca_cert_file: Some("certs/ca.pem".into()),
-            client_cert_file: Some("certs/client_cert.pem".into()),
-            client_key_file: Some("certs/client_key.pem".into()),
-            username: Some("user".into()),
-            password: Some("secret".into()),
-        }
-    }
-
-    fn all_exist(_: &str) -> bool {
-        true
+    #[test]
+    fn tls_support_defaults_to_on() {
+        let mqtt: MqttConfig = toml::from_str("").unwrap();
+        assert!(mqtt.tls_support);
+        assert!(removed_mqtt_keys(&mqtt).is_empty());
+        assert!(MqttConfig::default().tls_support);
     }
 
     #[test]
-    fn plain_url_is_plain() {
+    fn the_old_broker_keys_are_only_reported() {
+        let mqtt: MqttConfig = toml::from_str(
+            "tls_support = false\nbroker_url = \"mqtts://b.example\"\nauth_mode = \"mtls\"\n\
+             client_cert_file = \"certs/c.pem\"\n",
+        )
+        .unwrap();
+        assert!(!mqtt.tls_support);
         assert_eq!(
-            mqtt_security(&mqtt("mqtt://broker:1883", "basic"), all_exist),
-            Ok(MqttSecurity::Plain)
+            removed_mqtt_keys(&mqtt),
+            ["auth_mode", "broker_url", "client_cert_file"]
         );
-    }
-
-    #[test]
-    fn mtls_needs_mqtts() {
-        assert!(mqtt_security(&mqtt("mqtt://broker", "mtls"), all_exist).is_err());
-    }
-
-    #[test]
-    fn unknown_auth_mode_is_rejected() {
-        assert!(mqtt_security(&mqtt("mqtts://broker", "token"), all_exist).is_err());
-    }
-
-    #[test]
-    fn mqtts_with_basic_verifies_the_broker_only() {
-        assert_eq!(
-            mqtt_security(&mqtt("mqtts://broker", "basic"), all_exist),
-            Ok(MqttSecurity::Tls {
-                ca: "certs/ca.pem".into(),
-                client: None
-            })
-        );
-    }
-
-    #[test]
-    fn mtls_takes_the_client_certificate() {
-        assert_eq!(
-            mqtt_security(&mqtt("mqtts://broker", "mtls"), all_exist),
-            Ok(MqttSecurity::Tls {
-                ca: "certs/ca.pem".into(),
-                client: Some((
-                    "certs/client_cert.pem".into(),
-                    "certs/client_key.pem".into()
-                ))
-            })
-        );
-    }
-
-    #[test]
-    fn tls_needs_the_ca_and_existing_files() {
-        let mut no_ca = mqtt("mqtts://broker", "basic");
-        no_ca.ca_cert_file = None;
-        assert!(mqtt_security(&no_ca, all_exist).is_err());
-
-        let missing_key = |p: &str| p != "certs/client_key.pem";
-        assert!(mqtt_security(&mqtt("mqtts://broker", "mtls"), missing_key).is_err());
-        // Basic auth doesn't read the client files.
-        assert!(mqtt_security(&mqtt("mqtts://broker", "basic"), missing_key).is_ok());
-    }
-
-    #[test]
-    fn mtls_sends_no_password() {
-        let config = mqtt("mqtts://broker", "mtls");
-        let security = mqtt_security(&config, all_exist).unwrap();
-        let (code, user, pass) = mqtt_security_code(&config, &security);
-        assert!(code.contains("include_bytes!(\"../../certs/ca.pem\")"));
-        assert!(code.contains("key_pem: include_bytes!(\"../../certs/client_key.pem\")"));
-        assert_eq!((user.as_str(), pass.as_str()), ("", ""));
-    }
-
-    #[test]
-    fn no_auth_sends_no_password_with_or_without_tls() {
-        for url in ["mqtt://broker", "mqtts://broker"] {
-            let config = mqtt(url, "none");
-            let security = mqtt_security(&config, all_exist).unwrap();
-            let (_, user, pass) = mqtt_security_code(&config, &security);
-            assert_eq!((user.as_str(), pass.as_str()), ("", ""));
-        }
-    }
-
-    #[test]
-    fn plain_and_basic_keep_the_password() {
-        let config = mqtt("mqtt://broker", "basic");
-        let (code, user, pass) = mqtt_security_code(&config, &MqttSecurity::Plain);
-        assert!(code.contains("= None;"));
-        assert_eq!((user.as_str(), pass.as_str()), ("user", "secret"));
-    }
-
-    #[test]
-    fn absolute_paths_are_kept() {
-        let config = mqtt("mqtts://broker", "basic");
-        let security = MqttSecurity::Tls {
-            ca: "/etc/opencar/ca.pem".into(),
-            client: None,
-        };
-        let (code, _, _) = mqtt_security_code(&config, &security);
-        assert!(code.contains("include_bytes!(\"/etc/opencar/ca.pem\")"));
-        assert!(code.contains("client: None"));
     }
 }

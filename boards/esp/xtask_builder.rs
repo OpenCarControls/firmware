@@ -250,31 +250,14 @@ fn mqtt_driver_spawn_code(uplink: Uplink) -> String {
 
 /// Whether the build has TLS for MQTT (the `mqtt-tls` feature): every build with an
 /// uplink, since the broker is set at runtime over BLE, unless `tls_support` turns it off.
-/// A build with LTE needs it, and refuses a `mqtt://` built-in broker: over the internet
-/// plain MQTT shows the broker's password and who talks to the device (docs/mqtt-relay.md).
-fn esp_mqtt_tls(
-    security: &crate::MqttSecurity,
-    broker_url: &str,
-    tls_support: bool,
-    uplink: Uplink,
-) -> Result<bool, String> {
+/// A build with LTE needs it: over the internet plain MQTT shows the broker's password and
+/// who talks to the device, so the device refuses a `mqtt://` broker (docs/mqtt-relay.md).
+fn esp_mqtt_tls(tls_support: bool, uplink: Uplink) -> Result<bool, String> {
     if uplink == Uplink::None {
         return Ok(false);
     }
-    let tls_broker = matches!(security, crate::MqttSecurity::Tls { .. });
-    if uplink.has_lte() {
-        if !tls_support {
-            return Err("[network.mqtt].tls_support = false: a build with LTE needs TLS".into());
-        }
-        if !broker_url.is_empty() && !tls_broker {
-            return Err(format!(
-                "[network.mqtt].broker_url = \"{broker_url}\": a build with LTE needs a mqtts:// \
-                 broker (or none, to set it over BLE)"
-            ));
-        }
-    }
-    if tls_broker && !tls_support {
-        return Err("[network.mqtt].broker_url is mqtts:// but tls_support = false".into());
+    if uplink.has_lte() && !tls_support {
+        return Err("[network.mqtt].tls_support = false: a build with LTE needs TLS".into());
     }
     Ok(tls_support)
 }
@@ -628,7 +611,7 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str("[package]\nname = \"app-build\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n");
         cargo_toml.push_str("[dependencies]\n");
         cargo_toml.push_str("core-interface = { path = \"../core-interface\" }\n");
-        let mqtt_security = crate::checked_mqtt_security(config);
+        crate::warn_removed_mqtt_keys(config);
         // LAN direct runs on the WiFi stack, also in a build that joins LTE too.
         let lan_enabled = lan_on_uplink(config.network.lan.enabled, config.network.wifi.enabled);
         let lte = &config.network.lte;
@@ -642,12 +625,7 @@ impl TargetBuilder for Builder {
             eprintln!("\u{274c} {e}");
             exit(1);
         });
-        let mqtt_tls_built_in = esp_mqtt_tls(
-            &mqtt_security,
-            &config.network.mqtt.broker_url,
-            config.network.mqtt.tls_support,
-            uplink,
-        )
+        let mqtt_tls_built_in = esp_mqtt_tls(config.network.mqtt.tls_support, uplink)
         .unwrap_or_else(|e| {
             eprintln!("\u{274c} {e}");
             exit(1);
@@ -697,9 +675,6 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str("\n[profile.dev]\nopt-level = \"s\"\ndebug = true\n");
 
         // Build .app_build/src/main.rs from template
-        let (mqtt_tls, mqtt_username, mqtt_password) =
-            crate::mqtt_security_code(&config.network.mqtt, &mqtt_security);
-
         // Generate network constants and WiFi/MQTT driver spawn
 
         let ble_device_name = esp_hw
@@ -783,18 +758,7 @@ impl TargetBuilder for Builder {
         }
 
         let network_constants = if uplink != Uplink::None {
-            format!(
-                "{uplink}\
-                 const MQTT_BROKER_URL: &str = \"{url}\";\n\
-                 const MQTT_USERNAME: &str = \"{user}\";\n\
-                 const MQTT_PASSWORD: &str = \"{pass}\";\n\
-                 {ble}",
-                uplink = uplink_constants,
-                url = escape_rust_string(&config.network.mqtt.broker_url),
-                user = mqtt_username,
-                pass = mqtt_password,
-                ble = ble_constants,
-            )
+            format!("{uplink_constants}{ble_constants}")
         } else {
             ble_constants
         };
@@ -833,7 +797,7 @@ impl TargetBuilder for Builder {
 
         let mqtt_driver_spawn = if uplink != Uplink::None {
             format!(
-                "    board_esp::set_mqtt_broker(MQTT_BROKER_URL, MQTT_USERNAME, MQTT_PASSWORD, MQTT_TLS, {tls}, {lte});\n{spawn}",
+                "    core_interface::set_mqtt_tls_support({tls}, {lte});\n{spawn}",
                 tls = mqtt_tls_built_in,
                 lte = uplink.has_lte(),
                 spawn = mqtt_driver_spawn_code(uplink),
@@ -974,7 +938,6 @@ impl TargetBuilder for Builder {
             .replace("{CAN_HARDWARE_INIT}", &can_hardware_init)
             .replace("{CAN_TASK_DEFS}", &can_task_defs)
             .replace("{CAN_DRIVER_SPAWN}", &can_driver_spawn)
-            .replace("{MQTT_TLS}", &mqtt_tls)
             .replace("{NETWORK_CONSTANTS}", &network_constants)
             .replace("{NETWORK_HARDWARE_INIT}", &network_hardware_init)
             .replace("{BLE_DRIVER_SPAWN}", &ble_driver_spawn)
@@ -1237,27 +1200,14 @@ mod lte_tests {
 
     #[test]
     fn tls_is_built_in_unless_turned_off_and_lte_needs_it() {
-        use crate::MqttSecurity;
-        let plain = MqttSecurity::Plain;
-        let tls = MqttSecurity::Tls {
-            ca: "certs/ca.pem".into(),
-            client: None,
-        };
         // Set over BLE: TLS in every build with an uplink.
-        assert_eq!(esp_mqtt_tls(&plain, "", true, Uplink::Wifi), Ok(true));
-        assert_eq!(esp_mqtt_tls(&plain, "", true, Uplink::None), Ok(false));
-        assert_eq!(esp_mqtt_tls(&plain, "", false, Uplink::Wifi), Ok(false));
-        assert_eq!(
-            esp_mqtt_tls(&plain, "mqtt://10.0.0.2", false, Uplink::Wifi),
-            Ok(false)
-        );
-        assert!(esp_mqtt_tls(&tls, "mqtts://b.example", false, Uplink::Wifi).is_err());
-        // LTE needs TLS, and refuses a plain built-in broker.
+        assert_eq!(esp_mqtt_tls(true, Uplink::Wifi), Ok(true));
+        assert_eq!(esp_mqtt_tls(true, Uplink::None), Ok(false));
+        assert_eq!(esp_mqtt_tls(false, Uplink::Wifi), Ok(false));
+        // LTE needs TLS.
         for uplink in [Uplink::Lte, Uplink::Both] {
-            assert_eq!(esp_mqtt_tls(&plain, "", true, uplink), Ok(true));
-            assert_eq!(esp_mqtt_tls(&tls, "mqtts://b.example", true, uplink), Ok(true));
-            assert!(esp_mqtt_tls(&plain, "mqtt://b.example", true, uplink).is_err());
-            assert!(esp_mqtt_tls(&plain, "", false, uplink).is_err());
+            assert_eq!(esp_mqtt_tls(true, uplink), Ok(true));
+            assert!(esp_mqtt_tls(false, uplink).is_err());
         }
     }
 

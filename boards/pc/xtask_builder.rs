@@ -228,9 +228,7 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str(&format!("log = \"{}\"\n", v("log")));
 
         // Build .app_build/src/main.rs from template
-        let mqtt_security = crate::checked_mqtt_security(config);
-        let (mqtt_tls, mqtt_username, mqtt_password) =
-            crate::mqtt_security_code(&config.network.mqtt, &mqtt_security);
+        crate::warn_removed_mqtt_keys(config);
 
         // Generate network constants and MQTT driver spawn
         let ble_device_name = pc_hw
@@ -255,8 +253,7 @@ impl TargetBuilder for Builder {
         }
 
         let network_constants = format!(
-            "const MQTT_BROKER_URL: &str = \"{url}\";\n\
-             const MQTT_BROKER_FILE: &str = \"{mqtt_broker_path}\";\n\
+            "const MQTT_BROKER_FILE: &str = \"{mqtt_broker_path}\";\n\
              const BLE_DEVICE_NAME_BASE: &str = \"{ble_name}\";\n\
              const BLE_HTTP_BIND: &str = \"{ble_http_bind}\";\n\
              const BLE_HTTP_PORT: u16 = {ble_http_port};\n\
@@ -266,10 +263,7 @@ impl TargetBuilder for Builder {
              const CAN_RW_APPROVAL_FILE: &str = \"{approval_path}\";\n\
              const PHONE_VALIDATIONS_FILE: &str = \"{validations_path}\";\n\
              const DEVICE_IDENTITY_FILE: &str = \"{identity_path}\";\n\
-             const CLIENT_KEYS_FILE: &str = \"{client_keys_path}\";\n\
-             const MQTT_USERNAME: &str = \"{user}\";\n\
-             const MQTT_PASSWORD: &str = \"{pass}\";",
-            url = escape_rust_string(&config.network.mqtt.broker_url),
+             const CLIENT_KEYS_FILE: &str = \"{client_keys_path}\";",
             mqtt_broker_path = escape_rust_string(&pc_hw.mqtt_broker_file),
             ble_name = ble_device_name,
             ble_http_bind = pc_hw.ble.http_bind,
@@ -281,8 +275,6 @@ impl TargetBuilder for Builder {
             validations_path = escape_rust_string(&pc_hw.phone_validations_file),
             identity_path = escape_rust_string(&pc_hw.device_identity_file),
             client_keys_path = escape_rust_string(&pc_hw.client_keys_file),
-            user = mqtt_username,
-            pass = mqtt_password,
         );
 
         let ble_http_spawn = "    spawner\n\
@@ -324,7 +316,6 @@ impl TargetBuilder for Builder {
             .replace("{VEHICLE_CRATE_IDENT}", &vehicle_crate_ident)
             .replace("{CAN_SPAWNS}", &format!("{fd_declarations}{can_spawns}"))
             .replace("{BLE_HTTP_SPAWN}", &ble_http_spawn)
-            .replace("{MQTT_TLS}", &mqtt_tls)
             .replace("{NETWORK_CONSTANTS}", &network_constants)
             .replace("{MQTT_DRIVER_SPAWN}", &mqtt_driver_spawn)
             .replace("{CAN_LOGGER_SPAWN}", &can_logger_spawn)

@@ -1,16 +1,15 @@
 //! The MQTT relay's broker settings (docs/mqtt-relay.md in the contracts, "Broker
-//! settings"): a validated phone sets them over BLE, they replace the built-in broker,
-//! anything invalid is refused and keeps the old ones, and the password and the key are
-//! never reported back.
+//! settings"): a validated phone sets them over BLE (the only way: none is built in),
+//! anything invalid is refused and keeps the old ones, the password is never reported
+//! back, and the client certificate (mTLS) is gone.
 
 use core_interface::{
-    BLE_TX_CHANNEL, MqttCertBytes, MqttClientCert, MqttTls, MqttTrust, add_paired_phone,
-    certificate_public_key_sha256, certificate_spki, clear_mqtt_broker_settings,
-    clear_paired_phones, confirm_car_fingerprint, confirm_car_identity, encode_mqtt_broker,
-    handle_ble_message, init, mqtt_broker, mqtt_broker_generation, mqtt_broker_state,
-    parse_broker_url, proto, reset_can_access_for_tests, reset_mqtt_broker_for_tests,
-    reset_phone_trust_for_tests, reset_phone_validation_for_tests, restore_mqtt_broker,
-    revoke_car_identity, set_builtin_mqtt_broker, set_mqtt_broker_connection, set_mqtt_tls_support,
+    BLE_TX_CHANNEL, MqttTrust, add_paired_phone, certificate_public_key_sha256, certificate_spki,
+    clear_mqtt_broker_settings, clear_paired_phones, confirm_car_fingerprint, confirm_car_identity,
+    encode_mqtt_broker, handle_ble_message, init, mqtt_broker, mqtt_broker_generation,
+    mqtt_broker_state, parse_broker_url, proto, reset_can_access_for_tests,
+    reset_mqtt_broker_for_tests, reset_phone_trust_for_tests, reset_phone_validation_for_tests,
+    restore_mqtt_broker, revoke_car_identity, set_mqtt_broker_connection, set_mqtt_tls_support,
     try_take_mqtt_broker_to_store, validate_phone_for_tests,
 };
 use proto::app_to_device::Payload;
@@ -23,7 +22,8 @@ const CAR: &[u8] = b"KNAC381AAP5000001";
 const OWNER: &[u8] = b"ble:\x01\x02\x03\x04\x05\x06";
 const BONDED: &[u8] = b"ble:\x0A\x0B\x0C\x0D\x0E\x0F";
 
-/// A self-signed P-256 certificate for `broker.test`, and its key (test only).
+/// A self-signed P-256 certificate for `broker.test`, and its key (test only; the key stands
+/// for a client key stored by firmware with mTLS).
 const CERT: &[u8] = include_bytes!("fixtures/broker-selfsigned.der");
 const KEY: &[u8] = include_bytes!("fixtures/broker-selfsigned-key.der");
 /// `openssl x509 -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256`.
@@ -37,7 +37,7 @@ fn hex(s: &str) -> Vec<u8> {
 }
 
 /// The car identified, the owner validated and a second phone only bonded; a WiFi build
-/// with TLS and no built-in broker, its stored settings restored (none).
+/// with TLS, its stored settings restored (none).
 fn boot() {
     init(PLATFORM_ID);
     revoke_car_identity();
@@ -111,8 +111,6 @@ fn assert_refused(resp: &proto::CommandResponse, reason: proto::MqttBrokerRefusa
     assert_eq!(refusal(resp), Some(reason));
 }
 
-const BUILT_IN_CA: &[u8] = b"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n";
-
 // ── Parsing ───────────────────────────────────────────────────────────────────
 
 #[test]
@@ -157,7 +155,7 @@ fn the_public_key_hash_is_that_of_the_spki() {
 // ── Built-in and stored settings ──────────────────────────────────────────────
 
 #[test]
-fn the_built_in_broker_is_used_until_one_is_set() {
+fn the_relay_is_off_until_a_phone_sets_a_broker() {
     boot();
     assert!(mqtt_broker().is_none());
     assert_eq!(
@@ -169,26 +167,6 @@ fn the_built_in_broker_is_used_until_one_is_set() {
         Some(proto::MqttBrokerConnection::NotConfigured as i32)
     );
 
-    let tls = MqttTls {
-        ca_pem: BUILT_IN_CA,
-        client: None,
-    };
-    assert!(set_builtin_mqtt_broker(
-        "mqtts://dev.example",
-        "dev",
-        "secret",
-        Some(tls)
-    ));
-    let broker = mqtt_broker().unwrap();
-    assert_eq!(broker.host, "dev.example");
-    assert_eq!(
-        broker.trust,
-        Some(MqttTrust::Ca(MqttCertBytes::Pem(BUILT_IN_CA)))
-    );
-    let state = mqtt_broker_state();
-    assert_eq!(state.source, Some(proto::MqttBrokerSource::BuiltIn as i32));
-    assert_eq!(state.password_set, Some(true));
-
     let resp = system(
         OWNER,
         set_broker("mqtts://b.example", Some("pw"), public_roots()),
@@ -197,34 +175,21 @@ fn the_built_in_broker_is_used_until_one_is_set() {
     let broker = mqtt_broker().unwrap();
     assert_eq!(broker.host, "b.example");
     assert_eq!(broker.trust, Some(MqttTrust::PublicRoots));
+    let state = mqtt_broker_state();
     assert_eq!(
-        mqtt_broker_state().source,
+        state.source,
         Some(proto::MqttBrokerSource::SetOverBle as i32)
     );
+    assert_eq!(state.password_set, Some(true));
 
-    // Clearing goes back to the built-in broker.
+    // Clearing turns the relay off.
     assert!(system(OWNER, Action::ClearMqttBroker(Default::default())).success);
-    assert_eq!(mqtt_broker().unwrap().host, "dev.example");
-    assert_eq!(try_take_mqtt_broker_to_store(), Some(Vec::new()));
-}
-
-#[test]
-fn a_built_in_url_that_does_not_match_its_tls_is_ignored() {
-    boot();
-    assert!(!set_builtin_mqtt_broker(
-        "mqtt://dev.example",
-        "",
-        "",
-        Some(MqttTls {
-            ca_pem: BUILT_IN_CA,
-            client: Some(MqttClientCert {
-                cert_pem: BUILT_IN_CA,
-                key_pem: BUILT_IN_CA,
-            }),
-        })
-    ));
-    assert!(!set_builtin_mqtt_broker("ftp://dev.example", "", "", None));
     assert!(mqtt_broker().is_none());
+    assert_eq!(
+        mqtt_broker_state().source,
+        Some(proto::MqttBrokerSource::None as i32)
+    );
+    assert_eq!(try_take_mqtt_broker_to_store(), Some(Vec::new()));
 }
 
 #[test]
@@ -240,14 +205,6 @@ fn settings_are_stored_and_restored() {
         ),
     );
     assert!(resp.success, "{}", resp.error_message);
-    let resp = system(
-        OWNER,
-        Action::SetMqttClientCertificate(proto::SetMqttClientCertificateCommand {
-            certificate_der: CERT.to_vec(),
-            private_key_der: KEY.to_vec(),
-        }),
-    );
-    assert!(resp.success, "{}", resp.error_message);
 
     let stored = try_take_mqtt_broker_to_store().unwrap();
     assert_eq!(stored, encode_mqtt_broker());
@@ -258,7 +215,8 @@ fn settings_are_stored_and_restored() {
     assert_eq!(mqtt_broker().unwrap(), before);
     assert_eq!(before.port, 8884);
     assert_eq!(before.password, "pw");
-    assert!(before.client.is_some());
+    // Restoring as stored has nothing to store again.
+    assert_eq!(try_take_mqtt_broker_to_store(), None);
 
     // Anything malformed reads as no settings.
     reset_mqtt_broker_for_tests();
@@ -267,7 +225,37 @@ fn settings_are_stored_and_restored() {
 }
 
 #[test]
-fn the_state_never_carries_the_password_or_the_key() {
+fn a_client_certificate_stored_by_an_older_firmware_is_erased() {
+    boot();
+    assert!(
+        system(
+            OWNER,
+            set_broker("mqtts://b.example", Some("pw"), public_roots())
+        )
+        .success
+    );
+    let current = try_take_mqtt_broker_to_store().unwrap();
+    let expected = mqtt_broker().unwrap();
+    // The same settings as firmware with mTLS stored them: the client certificate and key
+    // in the last two fields, which are empty now.
+    assert_eq!(&current[current.len() - 4..], &[0, 0, 0, 0]);
+    let mut legacy = current[..current.len() - 4].to_vec();
+    for field in [CERT, KEY] {
+        legacy.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        legacy.extend_from_slice(field);
+    }
+
+    reset_mqtt_broker_for_tests();
+    assert!(restore_mqtt_broker(&legacy));
+    assert_eq!(mqtt_broker().unwrap(), expected);
+    // Stored again at once, without the key.
+    let rewritten = try_take_mqtt_broker_to_store().unwrap();
+    assert_eq!(rewritten, current);
+    assert!(!rewritten.windows(KEY.len()).any(|w| w == KEY));
+}
+
+#[test]
+fn the_state_never_carries_the_password() {
     boot();
     let resp = system(
         OWNER,
@@ -278,25 +266,19 @@ fn the_state_never_carries_the_password_or_the_key() {
         ),
     );
     assert!(resp.success);
-    system(
-        OWNER,
-        Action::SetMqttClientCertificate(proto::SetMqttClientCertificateCommand {
-            certificate_der: CERT.to_vec(),
-            private_key_der: KEY.to_vec(),
-        }),
-    );
     let state = mqtt_broker_state();
     assert_eq!(state.url.as_deref(), Some("mqtts://b.example"));
     assert_eq!(state.username.as_deref(), Some("car"));
     assert_eq!(state.password_set, Some(true));
-    assert_eq!(state.client_certificate_set, Some(true));
+    #[allow(deprecated)]
+    let client_certificate_set = state.client_certificate_set;
+    assert_eq!(client_certificate_set, None);
     assert_eq!(
         state.trust_kind,
         Some(proto::MqttBrokerTrustKind::CaCertificate as i32)
     );
     let encoded = prost::Message::encode_to_vec(&state);
     assert!(!encoded.windows(7).any(|w| w == b"hunter2"));
-    assert!(!encoded.windows(KEY.len()).any(|w| w == KEY));
     assert!(!format!("{:?}", mqtt_broker().unwrap()).contains("hunter2"));
 }
 
@@ -354,7 +336,6 @@ fn only_a_validated_phone_sets_the_broker() {
     for action in [
         set_broker("mqtts://b.example", None, public_roots()),
         Action::ClearMqttBroker(Default::default()),
-        Action::SetMqttClientCertificate(Default::default()),
     ] {
         let resp = system(BONDED, action);
         assert!(!resp.success);
@@ -442,34 +423,31 @@ fn lte_needs_tls_and_tls_needs_support() {
 }
 
 #[test]
-fn a_client_certificate_needs_a_tls_broker_set_over_ble() {
-    use proto::MqttBrokerRefusalReason as R;
+#[allow(deprecated)]
+fn the_client_certificate_command_only_takes_none() {
     boot();
-    let cert = || {
-        Action::SetMqttClientCertificate(proto::SetMqttClientCertificateCommand {
-            certificate_der: CERT.to_vec(),
-            private_key_der: KEY.to_vec(),
-        })
-    };
-    assert_refused(&system(OWNER, cert()), R::NoTlsBroker);
-    assert!(system(OWNER, set_broker("mqtt://b.example", None, None)).success);
-    assert_refused(&system(OWNER, cert()), R::NoTlsBroker);
-
     assert!(system(OWNER, set_broker("mqtts://b.example", None, public_roots())).success);
-    assert_refused(
-        &system(
-            OWNER,
+    let broker = mqtt_broker().unwrap();
+    let generation = mqtt_broker_generation();
+    let _ = try_take_mqtt_broker_to_store();
+
+    // What an older app sends after the broker when it has no certificate: accepted, and
+    // changes nothing.
+    let resp = system(OWNER, Action::SetMqttClientCertificate(Default::default()));
+    assert!(resp.success, "{}", resp.error_message);
+    // A certificate is refused, from any phone.
+    for phone in [OWNER, BONDED] {
+        let resp = system(
+            phone,
             Action::SetMqttClientCertificate(proto::SetMqttClientCertificateCommand {
                 certificate_der: CERT.to_vec(),
-                private_key_der: KEY[1..].to_vec(),
+                private_key_der: KEY.to_vec(),
             }),
-        ),
-        R::InvalidPrivateKey,
-    );
-    assert!(system(OWNER, cert()).success);
-    // New broker settings keep it; both empty removes it.
-    assert!(system(OWNER, set_broker("mqtts://c.example", None, public_roots())).success);
-    assert!(mqtt_broker().unwrap().client.is_some());
-    assert!(system(OWNER, Action::SetMqttClientCertificate(Default::default())).success);
-    assert!(mqtt_broker().unwrap().client.is_none());
+        );
+        assert!(!resp.success);
+        assert_eq!(resp.status_code, proto::CommandStatusCode::Failed as i32);
+    }
+    assert_eq!(mqtt_broker().unwrap(), broker);
+    assert_eq!(mqtt_broker_generation(), generation);
+    assert_eq!(try_take_mqtt_broker_to_store(), None);
 }
