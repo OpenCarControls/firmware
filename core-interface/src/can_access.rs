@@ -290,11 +290,12 @@ pub fn can_access_state() -> proto::CanAccessState {
 
 /// A BLE state update carrying only the system state with [`can_access_state`], the
 /// connected phone's [`crate::phone_access_state`], the device's
-/// identity for the secure channel (`identity.rs`), its LAN address (`lan.rs`) and its MQTT
-/// broker (`mqtt_broker.rs`).
+/// identity for the secure channel (`identity.rs`), its LAN address (`lan.rs`), its MQTT
+/// broker (`mqtt_broker.rs`) and the epoch of the sealed state's key (`sealed_state.rs`).
 pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::platform_id(),
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {
@@ -304,6 +305,7 @@ pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
                     device_identity: crate::identity::device_identity(),
                     lan_address: crate::lan::lan_address(),
                     mqtt_broker: Some(crate::mqtt_broker::mqtt_broker_state()),
+                    state_key_epoch: crate::sealed_state::state_key_epoch(),
                     ..Default::default()
                 }),
                 vehicle_state: None,
@@ -327,6 +329,7 @@ type AccessStates = (
     proto::CanAccessState,
     Option<proto::PhoneAccessState>,
     proto::MqttBrokerState,
+    Option<u32>,
 );
 
 /// Queues [`can_access_state_update`] on BLE if the state changed since the last one
@@ -338,6 +341,7 @@ pub fn publish_can_access_state(timestamp_ms: u64) -> bool {
         can_access_state(),
         crate::phone_trust::phone_access_state(timestamp_ms),
         crate::mqtt_broker::mqtt_broker_state(),
+        crate::sealed_state::state_key_epoch(),
     );
     let due = LAST_PUBLISHED.lock(|last| match last.borrow().as_ref() {
         Some((sent, sent_at)) => {

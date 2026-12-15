@@ -26,8 +26,10 @@ use crate::proto;
 
 pub use crate::secure_channel::MAX_CLIENT_LABEL_BYTES;
 
-/// Format version of [`encode_client_keys`]; an unknown one reads as no key.
-const CLIENT_KEYS_FORMAT_VERSION: u8 = 1;
+/// Format version of [`encode_client_keys`]; an unknown one reads as no key. Version 1
+/// had no state key after the clients; it is still read.
+const CLIENT_KEYS_FORMAT_VERSION: u8 = 2;
+const CLIENT_KEYS_FORMAT_VERSION_1: u8 = 1;
 
 /// One enrolled client.
 #[derive(Clone)]
@@ -46,7 +48,7 @@ static CLIENT_KEYS: Mutex<CriticalSectionRawMutex, RefCell<Vec<ClientKey>>> =
 /// them. Only the latest value matters.
 static CLIENT_KEYS_TO_STORE: Signal<CriticalSectionRawMutex, Vec<u8>> = Signal::new();
 
-fn store_client_keys() {
+pub(crate) fn store_client_keys() {
     CLIENT_KEYS_TO_STORE.signal(encode_client_keys());
 }
 
@@ -107,19 +109,31 @@ pub(crate) fn enroll_client_key(
         public_key,
         label: cmd.label.clone(),
     };
-    CLIENT_KEYS.lock(|keys| {
-        let mut keys = keys.borrow_mut();
-        // A key belongs to one client: the channel maps it back to that client.
-        if keys
-            .iter()
-            .any(|k| k.public_key == entry.public_key && k.client_id != entry.client_id)
-        {
-            return Err(EnrollError::KeyInUse);
-        }
-        keys.retain(|k| k.client_id != entry.client_id);
-        keys.push(entry);
-        Ok(())
-    })?;
+    CLIENT_KEYS
+        .lock(|keys| {
+            let mut keys = keys.borrow_mut();
+            // A key belongs to one client: the channel maps it back to that client.
+            if keys
+                .iter()
+                .any(|k| k.public_key == entry.public_key && k.client_id != entry.client_id)
+            {
+                return Err(EnrollError::KeyInUse);
+            }
+            // Another key for the same phone: the old one is gone, so the state key rotates.
+            let replaced = keys
+                .iter()
+                .any(|k| k.client_id == entry.client_id && k.public_key != entry.public_key);
+            keys.retain(|k| k.client_id != entry.client_id);
+            keys.push(entry);
+            Ok(replaced)
+        })
+        .map(|replaced| {
+            if replaced {
+                crate::sealed_state::rotate_state_key();
+            }
+        })?;
+    // The first client gets a state key to read the sealed state with.
+    let _ = crate::sealed_state::ensure_state_key();
     store_client_keys();
     crate::phone_trust::notify_phone_access_changed();
     Ok(identity)
@@ -141,6 +155,11 @@ pub fn client_key_label(client_id: &[u8]) -> String {
             .map(|k| k.label.clone())
             .unwrap_or_default()
     })
+}
+
+/// Whether any client has a key enrolled.
+pub fn has_client_keys() -> bool {
+    CLIENT_KEYS.lock(|keys| !keys.borrow().is_empty())
 }
 
 /// The client a static public key belongs to: its ID and kind. For the secure channel's
@@ -165,6 +184,7 @@ pub(crate) fn forget_client_key(client_id: &[u8]) {
         keys.len() != before
     });
     if changed {
+        crate::sealed_state::rotate_state_key();
         store_client_keys();
     }
 }
@@ -178,6 +198,7 @@ pub(crate) fn clear_phone_client_keys() {
         keys.len() != before
     });
     if changed {
+        crate::sealed_state::rotate_state_key();
         store_client_keys();
     }
 }
@@ -193,6 +214,7 @@ pub(crate) fn prune_client_keys() {
         keys.len() != before
     });
     if changed {
+        crate::sealed_state::rotate_state_key();
         store_client_keys();
     }
 }
@@ -200,14 +222,16 @@ pub(crate) fn prune_client_keys() {
 // ── Persistence ───────────────────────────────────────────────────────────────
 
 /// The keys in the format the board stores: version, count, then for each client its
-/// kind, its ID with its length, its key, and its label with its length. Empty when there
-/// is none.
+/// kind, its ID with its length, its key, and its label with its length, then the state
+/// key of the sealed state (`sealed_state.rs`): its epoch, a flag and the key. The state
+/// key stays when the last client goes, so its epoch never goes back. Empty when there is
+/// neither.
 pub fn encode_client_keys() -> Vec<u8> {
-    CLIENT_KEYS.lock(|keys| {
+    if !crate::sealed_state::has_state_key_to_store() && !has_client_keys() {
+        return Vec::new();
+    }
+    let mut out = CLIENT_KEYS.lock(|keys| {
         let keys = keys.borrow();
-        if keys.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::with_capacity(2 + keys.len() * 80);
         out.push(CLIENT_KEYS_FORMAT_VERSION);
         out.push(keys.len() as u8);
@@ -220,7 +244,9 @@ pub fn encode_client_keys() -> Vec<u8> {
             out.extend_from_slice(k.label.as_bytes());
         }
         out
-    })
+    });
+    crate::sealed_state::encode_state_key_into(&mut out);
+    out
 }
 
 fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
@@ -232,10 +258,14 @@ fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-fn decode_client_keys(bytes: &[u8]) -> Option<Vec<ClientKey>> {
+/// What the board stored: the clients, and the state key's epoch and key (version 2).
+type Decoded = (Vec<ClientKey>, Option<(u32, Option<[u8; 32]>)>);
+
+fn decode_client_keys(bytes: &[u8]) -> Option<Decoded> {
     let mut rest = bytes;
     let header = take(&mut rest, 2)?;
-    if header[0] != CLIENT_KEYS_FORMAT_VERSION {
+    let version = header[0];
+    if version != CLIENT_KEYS_FORMAT_VERSION && version != CLIENT_KEYS_FORMAT_VERSION_1 {
         return None;
     }
     let count = header[1] as usize;
@@ -259,17 +289,26 @@ fn decode_client_keys(bytes: &[u8]) -> Option<Vec<ClientKey>> {
             label,
         });
     }
-    (rest.is_empty() && !keys.is_empty()).then_some(keys)
+    if version == CLIENT_KEYS_FORMAT_VERSION_1 {
+        return (rest.is_empty() && !keys.is_empty()).then_some((keys, None));
+    }
+    let state_key = crate::sealed_state::decode_state_key(rest)?;
+    Some((keys, Some(state_key)))
 }
 
 /// Loads the keys the board persisted ([`encode_client_keys`]). Called once at boot,
 /// before the transports start; [`crate::prune_phone_validations`] then drops those of
 /// phones no longer bonded. Anything malformed reads as no key: the phones enroll again.
 /// Returns whether any key was restored.
+///
+/// Also restores the sealed state's key, stored with them. A key restored without its
+/// clients' keys (malformed, or stored by an older firmware) is made again when needed.
 pub fn restore_client_keys(bytes: &[u8]) -> bool {
-    let keys = decode_client_keys(bytes).unwrap_or_default();
+    let (keys, state_key) = decode_client_keys(bytes).unwrap_or_default();
     let restored = !keys.is_empty();
     CLIENT_KEYS.lock(|k| *k.borrow_mut() = keys);
+    let (epoch, key) = state_key.unwrap_or((0, None));
+    crate::sealed_state::restore_state_key(epoch, key);
     restored
 }
 
@@ -284,8 +323,9 @@ pub fn try_take_client_keys_to_store() -> Option<Vec<u8>> {
     CLIENT_KEYS_TO_STORE.try_take()
 }
 
-/// Clears the registry and any pending store. For tests only.
+/// Clears the registry, the state key and any pending store. For tests only.
 pub fn reset_client_keys_for_tests() {
     CLIENT_KEYS.lock(|k| k.borrow_mut().clear());
     CLIENT_KEYS_TO_STORE.reset();
+    crate::sealed_state::restore_state_key(0, None);
 }

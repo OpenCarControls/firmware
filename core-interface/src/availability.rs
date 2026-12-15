@@ -179,6 +179,7 @@ pub fn command_availability_state_update(
 ) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::platform_id(),
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {

@@ -114,6 +114,61 @@ pub fn parse_csq_dbm(line: &str) -> Option<Option<i16>> {
     })
 }
 
+/// Days from 1970-01-01 to the date (proleptic Gregorian), for `year` >= 1970.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The network's time from `AT+CCLK?` (`+CCLK: "yy/MM/dd,hh:mm:ss±zz"`, local time and
+/// its offset from UTC in quarter hours), as a Unix time in ms. `None` if malformed. A
+/// modem that never got the time from the network answers its default (2000, 1980 or
+/// 2004, depending on the model): `core_interface::set_wall_clock` ignores those.
+pub fn parse_cclk_unix_ms(line: &str) -> Option<u64> {
+    let value = info_value(line, "+CCLK")?.trim().strip_prefix('"')?;
+    let value = value.strip_suffix('"')?;
+    let (date, time) = value.split_once(',')?;
+    let mut date = date.split('/').map(|v| v.parse::<i64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    if date.next().is_some() {
+        return None;
+    }
+    // The zone: the last 3 characters, a sign and two digits.
+    let split = time.len().checked_sub(3)?;
+    let (clock, zone) = time.split_at(split);
+    let zone_quarters: i64 = match zone.as_bytes().first()? {
+        b'+' => zone[1..].parse().ok()?,
+        b'-' => -zone[1..].parse::<i64>().ok()?,
+        _ => return None,
+    };
+    let mut clock = clock.split(':').map(|v| v.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if clock.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || !(0..=99).contains(&year)
+    {
+        return None;
+    }
+    let local_s =
+        days_from_civil(2000 + year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let utc_s = local_s - zone_quarters * 15 * 60;
+    u64::try_from(utc_s).ok().map(|s| s * 1_000)
+}
+
+/// Reads the network's time from the modem.
+pub const READ_CLOCK: &str = "AT+CCLK?";
+/// Lets the modem set its clock from the network's time (NITZ). Not every modem has it.
+pub const NETWORK_TIME_UPDATE: &str = "AT+CTZU=1";
+
 /// Why a configured value can't go into an AT command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandError {
@@ -176,6 +231,39 @@ mod tests {
         assert_eq!(final_result("RDY"), None);
         assert_eq!(final_result("CONNECTED"), None);
         assert_eq!(final_result("OKAY"), None);
+    }
+
+    #[test]
+    fn network_time() {
+        // 2026-01-01T00:00:00Z, given in UTC and in UTC+2 (8 quarter hours).
+        assert_eq!(
+            parse_cclk_unix_ms("+CCLK: \"26/01/01,00:00:00+00\""),
+            Some(1_767_225_600_000)
+        );
+        assert_eq!(
+            parse_cclk_unix_ms("+CCLK: \"26/01/01,02:00:00+08\""),
+            Some(1_767_225_600_000)
+        );
+        // UTC-5 (Montréal in winter): the evening before, local time.
+        assert_eq!(
+            parse_cclk_unix_ms("+CCLK: \"25/12/31,19:00:00-20\""),
+            Some(1_767_225_600_000)
+        );
+        // A leap day.
+        assert_eq!(
+            parse_cclk_unix_ms("+CCLK: \"28/02/29,12:00:00+00\""),
+            Some(1_835_438_400_000)
+        );
+        // The modem's default, before the network gave it the time: parsed, then refused
+        // by the wall clock.
+        assert_eq!(
+            parse_cclk_unix_ms("+CCLK: \"00/01/01,00:00:00+00\""),
+            Some(946_684_800_000)
+        );
+        assert_eq!(parse_cclk_unix_ms("+CCLK: 26/01/01,00:00:00+00"), None);
+        assert_eq!(parse_cclk_unix_ms("+CCLK: \"26/13/01,00:00:00+00\""), None);
+        assert_eq!(parse_cclk_unix_ms("+CCLK: \"26/01/01,00:00+00\""), None);
+        assert_eq!(parse_cclk_unix_ms("+CSQ: 20,99"), None);
     }
 
     #[test]

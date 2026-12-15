@@ -17,6 +17,9 @@ mod lan;
 #[cfg_attr(not(feature = "hardware"), allow(dead_code, unused_imports))]
 mod modem;
 mod network;
+// Only the `hardware` code runs it; host builds compile its pure parts for tests.
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+mod sntp;
 pub mod status_leds;
 // Only the `hardware` code uses it; host builds compile it for its tests.
 #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
@@ -139,6 +142,7 @@ mod hardware {
                 | Some(core_interface::proto::system_command::Action::SetMqttBroker(_))
                 | Some(core_interface::proto::system_command::Action::ClearMqttBroker(_))
                 | Some(core_interface::proto::system_command::Action::SetMqttClientCertificate(_))
+                | Some(core_interface::proto::system_command::Action::GetStateKey(_))
                 | None => {}
             }
         }

@@ -311,7 +311,13 @@ fn every_phone_key_goes_away_when_the_phones_are_cleared() {
     embassy_futures::block_on(clear_paired_phones());
     assert!(!is_client_key_enrolled(OWNER));
     assert!(!is_client_key_enrolled(SECOND));
-    assert!(encode_client_keys().is_empty());
+    // Only the sealed state's key is left, so its epoch never goes back.
+    let stored = encode_client_keys();
+    assert!(!stored.is_empty());
+    let epoch = core_interface::state_key_epoch();
+    reset_client_keys_for_tests();
+    assert!(!restore_client_keys(&stored));
+    assert_eq!(core_interface::state_key_epoch(), epoch);
 }
 
 #[test]

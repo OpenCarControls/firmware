@@ -20,6 +20,14 @@
 //! Each client has its own pair of topics, named by its key ID: the device answers on the
 //! client topic of the topic a frame came in on, and the secure channel drops a handshake
 //! whose key doesn't match it. State goes to each client's newest session only.
+//!
+//! The relay also keeps the sealed retained state on the broker (docs/sealed-state.md in
+//! the contracts, `sealed_state.rs`): the basic state, sealed with the state key and
+//! published retained on the state topic, with or without sessions. Right after the broker
+//! session starts, when the state changed (at most every [`SEALED_STATE_MIN_INTERVAL_MS`]),
+//! every [`SEALED_STATE_REFRESH_MS`] while unchanged, and at once when the key rotates.
+//! Only while the device knows the time. With no client enrolled, it removes the retained
+//! message instead (an empty retained publish).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,6 +39,7 @@ use embassy_sync::signal::Signal;
 use portable_atomic::{AtomicU32, Ordering};
 
 use crate::proto;
+use crate::sealed_state::{SEALED_STATE_MIN_INTERVAL_MS, SEALED_STATE_REFRESH_MS};
 use crate::secure_channel::{
     ChannelLink, FRAME_HANDSHAKE_RESPONSE, FRAME_HEADER_BYTES, SECURE_TX_CHANNEL, SessionHandle,
 };
@@ -51,11 +60,22 @@ impl RelayConnection {
     }
 }
 
-/// A frame to publish: its topic and payload.
+/// A frame to publish: its topic and payload, and whether the broker keeps it (only the
+/// sealed retained state, on the state topic). Every frame goes with QoS 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayFrame {
     pub topic: String,
     pub frame: Vec<u8>,
+    pub retain: bool,
+}
+
+/// What the relay published on the state topic during this broker session.
+#[derive(Default)]
+struct SealedPublished {
+    /// When, the epoch and the basic state of the last sealed state.
+    last: Option<(u64, u32, Vec<u8>)>,
+    /// The retained message was removed (no client enrolled).
+    cleared: bool,
 }
 
 /// The newest session of one client on the relay, and what it was sent.
@@ -77,11 +97,16 @@ struct Relay {
     /// 0 while there is no broker session.
     generation: u32,
     sessions: Vec<RelaySession>,
+    sealed: SealedPublished,
 }
 
 static RELAY: Mutex<CriticalSectionRawMutex, RefCell<Relay>> = Mutex::new(RefCell::new(Relay {
     generation: 0,
     sessions: Vec::new(),
+    sealed: SealedPublished {
+        last: None,
+        cleared: false,
+    },
 }));
 
 static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
@@ -142,6 +167,7 @@ fn end_current() {
     let previous = RELAY.lock(|relay| {
         let mut relay = relay.borrow_mut();
         relay.sessions.clear();
+        relay.sealed = SealedPublished::default();
         core::mem::take(&mut relay.generation)
     });
     if previous != 0 {
@@ -200,6 +226,7 @@ pub async fn relay_receive_frame(
     Some(RelayFrame {
         topic: client_topic(&device, client_key_id),
         frame: reply,
+        retain: false,
     })
 }
 
@@ -242,9 +269,11 @@ fn for_each_session(mut mark: impl FnMut(&mut RelaySession)) {
     }
 }
 
-/// A new vehicle state was published (`routing.rs`).
+/// A new vehicle state was published (`routing.rs`). Wakes the driver even without a
+/// session: the sealed state may be due.
 pub(crate) fn notify_state() {
     for_each_session(|s| s.state_due = true);
+    wake();
 }
 
 /// The command availability may have changed, or is due again (`availability.rs`).
@@ -252,7 +281,7 @@ pub(crate) fn notify_availability() {
     for_each_session(|s| s.availability_check = true);
 }
 
-/// The system state changed (the LAN address).
+/// The system state changed (the LAN address, the state key's epoch).
 pub(crate) fn notify_system() {
     for_each_session(|s| s.system_due = true);
 }
@@ -271,9 +300,13 @@ fn system_state_for(client_id: &[u8], now_ms: u64) -> Option<proto::SystemState>
             client_id, now_ms,
         ),
         lan_address: crate::lan::lan_address(),
+        state_key_epoch: crate::sealed_state::state_key_epoch(),
         ..Default::default()
     };
-    (state.command_availability.is_some() || state.lan_address.is_some()).then_some(state)
+    (state.command_availability.is_some()
+        || state.lan_address.is_some()
+        || state.state_key_epoch.is_some())
+    .then_some(state)
 }
 
 /// Picks what is due for the sessions at `now_ms`: a system state first, then a vehicle
@@ -343,6 +376,7 @@ fn basic_only(mut msg: proto::DeviceToApp) -> proto::DeviceToApp {
 fn system_update(timestamp_ms: u64, state: proto::SystemState) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
+        wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
         platform_id: crate::platform_id(),
         payload: Some(proto::device_to_app::Payload::StateUpdate(
             proto::StateUpdate {
@@ -355,7 +389,9 @@ fn system_update(timestamp_ms: u64, state: proto::SystemState) -> proto::DeviceT
 
 /// The next frame to publish on `conn` at `now_ms`, without waiting: a command response
 /// first, then a system state when due, then a vehicle state when due and allowed by the
-/// throttle. `None` when there is nothing to send (or `conn` is stale).
+/// throttle, then the sealed retained state when due (the only frame with `retain`).
+/// `None` when there is nothing to send (or `conn` is stale). Call it at least every few
+/// seconds even without a wake-up: the sealed state's refresh is driven by time.
 pub fn relay_try_next_frame(conn: RelayConnection, now_ms: u64) -> Option<RelayFrame> {
     if !is_current(conn) {
         return None;
@@ -371,12 +407,16 @@ pub fn relay_try_next_frame(conn: RelayConnection, now_ms: u64) -> Option<RelayF
             return Some(RelayFrame {
                 topic: client_topic(&device, &client_key_id),
                 frame,
+                retain: false,
             });
         }
     }
     let latest = crate::routing::latest_ble_state();
     loop {
-        let (session, client_key_id, msg) = match next_due(conn, now_ms, latest.is_some())? {
+        let Some(next) = next_due(conn, now_ms, latest.is_some()) else {
+            return next_sealed_frame(conn, &device, latest.as_ref(), now_ms);
+        };
+        let (session, client_key_id, msg) = match next {
             Next::System(session, key, state) => (session, key, system_update(now_ms, state)),
             Next::State(session, key) => (session, key, basic_only(latest.clone()?)),
         };
@@ -385,9 +425,86 @@ pub fn relay_try_next_frame(conn: RelayConnection, now_ms: u64) -> Option<RelayF
             return Some(RelayFrame {
                 topic: client_topic(&device, &client_key_id),
                 frame,
+                retain: false,
             });
         }
     }
+}
+
+/// The basic state bytes of a state update.
+fn basic_state_of(msg: &proto::DeviceToApp) -> Option<&[u8]> {
+    match &msg.payload {
+        Some(proto::device_to_app::Payload::StateUpdate(update)) => update
+            .vehicle_state
+            .as_ref()
+            .map(|vehicle| vehicle.basic_state_bytes.as_slice()),
+        _ => None,
+    }
+}
+
+/// The sealed retained state, when one is due on `conn` at `now_ms` (see the module
+/// docs), or the empty retained message that removes it when no client is enrolled.
+fn next_sealed_frame(
+    conn: RelayConnection,
+    device_key_id: &str,
+    latest: Option<&proto::DeviceToApp>,
+    now_ms: u64,
+) -> Option<RelayFrame> {
+    let topic = crate::sealed_state::sealed_state_topic(device_key_id);
+    if !crate::client_keys::has_client_keys() {
+        let clear = RELAY.lock(|relay| {
+            let mut relay = relay.borrow_mut();
+            if relay.generation != conn.generation || relay.sealed.cleared {
+                return false;
+            }
+            relay.sealed = SealedPublished {
+                last: None,
+                cleared: true,
+            };
+            true
+        });
+        return clear.then(|| RelayFrame {
+            topic,
+            frame: Vec::new(),
+            retain: true,
+        });
+    }
+    let basic = basic_state_of(latest?)?;
+    crate::wall_clock::wall_clock_ms_at(now_ms)?;
+    let epoch = crate::sealed_state::state_key_epoch();
+    let due = RELAY.lock(|relay| {
+        let relay = relay.borrow();
+        if relay.generation != conn.generation {
+            return false;
+        }
+        match &relay.sealed.last {
+            None => true,
+            Some((at, sent_epoch, sent_basic)) => {
+                let elapsed = now_ms.saturating_sub(*at);
+                Some(*sent_epoch) != epoch
+                    || elapsed >= SEALED_STATE_REFRESH_MS
+                    || (sent_basic.as_slice() != basic && elapsed >= SEALED_STATE_MIN_INTERVAL_MS)
+            }
+        }
+    });
+    if !due {
+        return None;
+    }
+    let (frame, epoch) = crate::sealed_state::seal_state(basic, now_ms)?;
+    RELAY.lock(|relay| {
+        let mut relay = relay.borrow_mut();
+        if relay.generation == conn.generation {
+            relay.sealed = SealedPublished {
+                last: Some((now_ms, epoch, basic.to_vec())),
+                cleared: false,
+            };
+        }
+    });
+    Some(RelayFrame {
+        topic,
+        frame,
+        retain: true,
+    })
 }
 
 /// The number of sessions the relay sends state to (each client's newest). For tests and
