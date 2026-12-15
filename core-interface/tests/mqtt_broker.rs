@@ -22,8 +22,7 @@ const CAR: &[u8] = b"KNAC381AAP5000001";
 const OWNER: &[u8] = b"ble:\x01\x02\x03\x04\x05\x06";
 const BONDED: &[u8] = b"ble:\x0A\x0B\x0C\x0D\x0E\x0F";
 
-/// A self-signed P-256 certificate for `broker.test`, and its key (test only; the key stands
-/// for a client key stored by firmware with mTLS).
+/// A self-signed P-256 certificate for `broker.test`, and its key (test only).
 const CERT: &[u8] = include_bytes!("fixtures/broker-selfsigned.der");
 const KEY: &[u8] = include_bytes!("fixtures/broker-selfsigned-key.der");
 /// `openssl x509 -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256`.
@@ -225,33 +224,19 @@ fn settings_are_stored_and_restored() {
 }
 
 #[test]
-fn a_client_certificate_stored_by_an_older_firmware_is_erased() {
+fn settings_stored_by_firmware_with_mtls_read_as_none() {
     boot();
-    assert!(
-        system(
-            OWNER,
-            set_broker("mqtts://b.example", Some("pw"), public_roots())
-        )
-        .success
-    );
-    let current = try_take_mqtt_broker_to_store().unwrap();
-    let expected = mqtt_broker().unwrap();
-    // The same settings as firmware with mTLS stored them: the client certificate and key
-    // in the last two fields, which are empty now.
-    assert_eq!(&current[current.len() - 4..], &[0, 0, 0, 0]);
-    let mut legacy = current[..current.len() - 4].to_vec();
+    assert!(system(OWNER, set_broker("mqtts://b.example", None, public_roots())).success);
+    let mut v1 = try_take_mqtt_broker_to_store().unwrap();
+    // Version 1 had a client certificate and key after the trust.
+    v1[0] = 1;
     for field in [CERT, KEY] {
-        legacy.extend_from_slice(&(field.len() as u16).to_le_bytes());
-        legacy.extend_from_slice(field);
+        v1.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        v1.extend_from_slice(field);
     }
-
     reset_mqtt_broker_for_tests();
-    assert!(restore_mqtt_broker(&legacy));
-    assert_eq!(mqtt_broker().unwrap(), expected);
-    // Stored again at once, without the key.
-    let rewritten = try_take_mqtt_broker_to_store().unwrap();
-    assert_eq!(rewritten, current);
-    assert!(!rewritten.windows(KEY.len()).any(|w| w == KEY));
+    assert!(!restore_mqtt_broker(&v1));
+    assert!(mqtt_broker().is_none());
 }
 
 #[test]
@@ -424,30 +409,22 @@ fn lte_needs_tls_and_tls_needs_support() {
 
 #[test]
 #[allow(deprecated)]
-fn the_client_certificate_command_only_takes_none() {
+fn the_client_certificate_command_is_refused() {
     boot();
     assert!(system(OWNER, set_broker("mqtts://b.example", None, public_roots())).success);
     let broker = mqtt_broker().unwrap();
-    let generation = mqtt_broker_generation();
     let _ = try_take_mqtt_broker_to_store();
-
-    // What an older app sends after the broker when it has no certificate: accepted, and
-    // changes nothing.
-    let resp = system(OWNER, Action::SetMqttClientCertificate(Default::default()));
-    assert!(resp.success, "{}", resp.error_message);
-    // A certificate is refused, from any phone.
-    for phone in [OWNER, BONDED] {
-        let resp = system(
-            phone,
-            Action::SetMqttClientCertificate(proto::SetMqttClientCertificateCommand {
-                certificate_der: CERT.to_vec(),
-                private_key_der: KEY.to_vec(),
-            }),
-        );
+    for cmd in [
+        Default::default(),
+        proto::SetMqttClientCertificateCommand {
+            certificate_der: CERT.to_vec(),
+            private_key_der: KEY.to_vec(),
+        },
+    ] {
+        let resp = system(OWNER, Action::SetMqttClientCertificate(cmd));
         assert!(!resp.success);
         assert_eq!(resp.status_code, proto::CommandStatusCode::Failed as i32);
     }
     assert_eq!(mqtt_broker().unwrap(), broker);
-    assert_eq!(mqtt_broker_generation(), generation);
     assert_eq!(try_take_mqtt_broker_to_store(), None);
 }

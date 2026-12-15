@@ -29,8 +29,10 @@ use crate::proto;
 
 include!(concat!(env!("OUT_DIR"), "/broker_settings.rs"));
 
-/// Format version of [`encode_mqtt_broker`]; an unknown one reads as no settings.
-const BROKER_FORMAT_VERSION: u8 = 1;
+/// Format version of [`encode_mqtt_broker`]; an unknown one reads as no settings. Version
+/// 1 (firmware with mTLS) also held a client certificate and key: it reads as no settings,
+/// so the phone sets the broker again.
+const BROKER_FORMAT_VERSION: u8 = 2;
 
 /// How the device trusts the broker's TLS certificate. There is no mode without
 /// verification.
@@ -131,8 +133,8 @@ pub async fn mqtt_broker_changed() {
 }
 
 /// How long new settings must stay unchanged before the driver reconnects to them, so
-/// settings changed several times in a row (an older app also sends an empty client
-/// certificate after the broker) make one reconnection, not a handshake that is dropped.
+/// settings changed several times in a row make one reconnection, not handshakes that are
+/// dropped.
 pub const MQTT_BROKER_SETTLE: embassy_time::Duration = embassy_time::Duration::from_millis(1500);
 
 /// Waits until [`mqtt_broker`] has stayed the same for [`MQTT_BROKER_SETTLE`]. For the
@@ -354,21 +356,6 @@ pub(crate) fn clear_mqtt_broker(source_device_id: &[u8]) -> Result<(), BrokerErr
     Ok(())
 }
 
-/// The deprecated `SetMqttClientCertificateCommand` (mTLS was removed): an empty one, what
-/// older apps send after the broker when there is no certificate, is accepted and changes
-/// nothing; one with a certificate is refused. Not checked for validation: it changes
-/// nothing either way.
-#[allow(deprecated)]
-pub(crate) fn set_mqtt_client_certificate(
-    cmd: &proto::SetMqttClientCertificateCommand,
-) -> Result<(), &'static str> {
-    if cmd.certificate_der.is_empty() && cmd.private_key_der.is_empty() {
-        Ok(())
-    } else {
-        Err("command rejected: this firmware doesn't support client certificates (mTLS)")
-    }
-}
-
 /// Forgets the settings set over BLE, for the bond reset: the relay turns off. The board
 /// erases what it stored itself.
 pub fn clear_mqtt_broker_settings() {
@@ -404,9 +391,8 @@ fn take_string(rest: &mut &[u8]) -> Option<String> {
 }
 
 /// The settings set over BLE, in the format the board stores: version, URL, username,
-/// password, trust (kind, then its bytes), then two empty fields where firmware with mTLS
-/// kept the client certificate and key, each with a 2-byte length. Empty when nothing is
-/// set over BLE. Holds the password: the board keeps it in its own flash only.
+/// password, trust (kind, then its bytes), each variable field with a 2-byte length. Empty
+/// when nothing is set over BLE. Holds the password: the board keeps it in its own flash only.
 pub fn encode_mqtt_broker() -> Vec<u8> {
     let Some(b) = mqtt_broker() else {
         return Vec::new();
@@ -428,15 +414,10 @@ pub fn encode_mqtt_broker() -> Vec<u8> {
             out.extend_from_slice(hash);
         }
     }
-    // The client certificate and key of firmware with mTLS, always empty now.
-    push_bytes(&mut out, &[]);
-    push_bytes(&mut out, &[]);
     out
 }
 
-/// The stored settings, and whether they still held a client certificate or key (stored
-/// by firmware with mTLS), which is dropped.
-fn decode_mqtt_broker(bytes: &[u8]) -> Option<(MqttBroker, bool)> {
+fn decode_mqtt_broker(bytes: &[u8]) -> Option<MqttBroker> {
     let mut rest = bytes;
     if take(&mut rest, 1)?[0] != BROKER_FORMAT_VERSION {
         return None;
@@ -455,33 +436,23 @@ fn decode_mqtt_broker(bytes: &[u8]) -> Option<(MqttBroker, bool)> {
     if trust.is_some() != tls {
         return None;
     }
-    let cert = take_bytes(&mut rest)?;
-    let key = take_bytes(&mut rest)?;
-    let had_client_certificate = !cert.is_empty() || !key.is_empty();
-    let broker = MqttBroker {
+    rest.is_empty().then_some(MqttBroker {
         url,
         host,
         port,
         username,
         password,
         trust,
-    };
-    rest.is_empty().then_some((broker, had_client_certificate))
+    })
 }
 
 /// Loads the settings the board persisted ([`encode_mqtt_broker`]), empty if none, and
 /// lets the driver start ([`mqtt_broker_ready`]). Called once at boot. Anything malformed
-/// reads as no settings. Settings stored with a client certificate (by firmware with mTLS)
-/// are kept without it, and stored again at once ([`mqtt_broker_to_store`]) so the private
-/// key is erased from the board's storage. Returns whether any were restored.
+/// reads as no settings. Returns whether any were restored.
 pub fn restore_mqtt_broker(bytes: &[u8]) -> bool {
-    let decoded = decode_mqtt_broker(bytes);
-    let restored = decoded.is_some();
-    let had_client_certificate = matches!(decoded, Some((_, true)));
-    SETTINGS.lock(|s| *s.borrow_mut() = decoded.map(|(broker, _)| broker));
-    if had_client_certificate {
-        TO_STORE.signal(encode_mqtt_broker());
-    }
+    let broker = decode_mqtt_broker(bytes);
+    let restored = broker.is_some();
+    SETTINGS.lock(|s| *s.borrow_mut() = broker);
     changed();
     READY.store(true, Ordering::Release);
     READY_SIGNAL.signal(());
