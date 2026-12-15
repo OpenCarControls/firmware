@@ -294,8 +294,11 @@ fn handle_mqtt_broker(
     let result = match action {
         Action::SetMqttBroker(cmd) => crate::mqtt_broker::set_mqtt_broker(source_device_id, cmd),
         Action::ClearMqttBroker(_) => crate::mqtt_broker::clear_mqtt_broker(source_device_id),
-        Action::SetMqttClientCertificate(cmd) => {
-            crate::mqtt_broker::set_mqtt_client_certificate(source_device_id, cmd)
+        #[allow(deprecated)]
+        Action::SetMqttClientCertificate(_) => {
+            return Err(Refusal::failed(
+                "command rejected: this firmware doesn't support client certificates (mTLS)",
+            ));
         }
         _ => return Ok(None),
     };
@@ -521,9 +524,9 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///     with a `CommandResponse` carrying a `SystemCommandResult`
 ///   - `enroll_client_key` → handled here (`client_keys.rs`), from a validated phone only
 ///     (`REJECTED_NOT_VALIDATED` otherwise), answered with the device identity
-///   - `set_mqtt_broker` / `clear_mqtt_broker` / `set_mqtt_client_certificate` → handled
-///     here (`mqtt_broker.rs`), from a validated phone only, answered with a
-///     `MqttBrokerRefusal` when refused
+///   - `set_mqtt_broker` / `clear_mqtt_broker` → handled here (`mqtt_broker.rs`), from a
+///     validated phone only, answered with a `MqttBrokerRefusal` when refused
+///   - `set_mqtt_client_certificate` (deprecated, mTLS was removed) → refused (`FAILED`)
 ///   - `get_state_key` → handled here (`sealed_state.rs`), from a phone with a client key
 ///     enrolled (`REJECTED_NOT_VALIDATED` otherwise), answered with the state key
 ///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
@@ -633,6 +636,7 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 let result = handle_enroll_client_key(&source_device_id, &cmd);
                 send_system_command_response(msg.message_id, result).await;
             }
+            #[allow(deprecated)]
             Some(
                 action @ (proto::system_command::Action::SetMqttBroker(_)
                 | proto::system_command::Action::ClearMqttBroker(_)

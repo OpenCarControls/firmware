@@ -1,10 +1,10 @@
 //! The MQTT relay's broker settings on the PC board (docs/mqtt-relay.md, "Broker
-//! settings"): the built-in broker from `[network.mqtt]`, and the settings a phone set over
-//! BLE, kept in a file (the ESP keeps them in flash).
+//! settings"): the settings a phone set over BLE, kept in a file (the ESP keeps them in
+//! flash). Nothing about the broker is compiled in.
 //!
 //! The file holds the bytes `core-interface` hands over (`encode_mqtt_broker`), as hex,
-//! like the validations file. It holds the broker's password and the client key: keep it
-//! private. A missing or malformed file means no settings set over BLE.
+//! like the validations file. It holds the broker's password: keep it private. A missing or
+//! malformed file means no broker (the relay is off).
 
 use std::sync::OnceLock;
 
@@ -12,20 +12,10 @@ use crate::phone_validations::{format_validations as format_hex, parse_validatio
 
 static MQTT_BROKER_PATH: OnceLock<&'static str> = OnceLock::new();
 
-/// Gives `core-interface` the built-in broker and the settings stored in `path`, and lets
-/// the MQTT driver start. Called once from `main`, before any task runs. The PC board
-/// always has TLS and no LTE.
-pub fn restore_mqtt_broker(
-    url: &str,
-    username: &str,
-    password: &str,
-    tls: Option<core_interface::MqttTls>,
-    path: &'static str,
-) {
+/// Gives `core-interface` the settings stored in `path`, and lets the MQTT driver start.
+/// Called once from `main`, before any task runs. The PC board always has TLS and no LTE.
+pub fn restore_mqtt_broker(path: &'static str) {
     core_interface::set_mqtt_tls_support(true, false);
-    if !core_interface::set_builtin_mqtt_broker(url, username, password, tls) {
-        log::error!("MQTT: the built-in broker URL '{url}' is invalid, ignoring it");
-    }
     let _ = MQTT_BROKER_PATH.set(path);
     let bytes = match std::fs::read_to_string(path) {
         Ok(content) => parse_hex(&content).unwrap_or_else(|| {

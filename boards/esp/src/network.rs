@@ -142,7 +142,7 @@ mod hardware {
 
         use super::Status;
         use core::sync::atomic::{AtomicBool, Ordering};
-        use core_interface::{MqttBroker, MqttCertBytes, MqttTrust};
+        use core_interface::{MqttBroker, MqttTrust};
         use mbedtls_rs::sys;
 
         /// MbedTLS's random source: the hardware RNG, a true random source while the radio
@@ -382,49 +382,19 @@ mod hardware {
             }
         }
 
-        /// MbedTLS parses PEM from a NUL-terminated string.
-        fn pem_cstr(pem: &[u8]) -> Option<CString> {
-            let pem = pem.strip_suffix(&[0]).unwrap_or(pem);
-            CString::new(pem).ok()
-        }
-
-        fn certificate(
-            bytes: &MqttCertBytes,
-        ) -> Result<mbedtls_rs::Certificate<'static>, &'static str> {
+        fn certificate(der: &[u8]) -> Result<mbedtls_rs::Certificate<'static>, &'static str> {
             use mbedtls_rs::{Certificate, X509};
-            match bytes {
-                MqttCertBytes::Pem(pem) => {
-                    let pem = pem_cstr(pem).ok_or("certificate isn't PEM text")?;
-                    Certificate::new(X509::PEM(&pem)).map_err(|_| "certificate")
-                }
-                MqttCertBytes::Der(der) => {
-                    Certificate::new(X509::DER(der)).map_err(|_| "certificate")
-                }
-            }
-        }
-
-        fn private_key(bytes: &MqttCertBytes) -> Result<mbedtls_rs::PrivateKey, &'static str> {
-            use mbedtls_rs::{PrivateKey, X509};
-            match bytes {
-                MqttCertBytes::Pem(pem) => {
-                    let pem = pem_cstr(pem).ok_or("client key isn't PEM text")?;
-                    PrivateKey::new(X509::PEM(&pem), None).map_err(|_| "client key")
-                }
-                MqttCertBytes::Der(der) => {
-                    PrivateKey::new(X509::DER(der), None).map_err(|_| "client key")
-                }
-            }
+            Certificate::new(X509::DER(der)).map_err(|_| "certificate")
         }
 
         /// The session config for a `mqtts://` broker: its certificate checked against
-        /// its trust, never without verification, and the device's certificate for mTLS.
+        /// its trust, never without verification. The device presents no certificate of
+        /// its own: it logs in with a username and password, or nothing.
         pub(super) fn client_config<'a>(
             broker: &MqttBroker,
             inputs: &'a TlsInputs,
         ) -> Result<mbedtls_rs::ClientSessionConfig<'a>, &'static str> {
-            use mbedtls_rs::{
-                AuthMode, Authentication, ClientSessionConfig, Credentials, VerifyCallback,
-            };
+            use mbedtls_rs::{AuthMode, ClientSessionConfig, VerifyCallback};
             let mut config = ClientSessionConfig::new();
             config.server_name = Some(inputs.server_name.as_c_str());
             config.auth_mode = AuthMode::Required;
@@ -442,12 +412,6 @@ mod hardware {
                         p_ctx: &inputs.pinned as *const [u8; 32] as *mut c_void,
                     });
                 }
-            }
-            if let Some(client) = &broker.client {
-                config.authentication = Some(Authentication::Certificate(Credentials {
-                    certificate: certificate(&client.certificate)?,
-                    private_key: private_key(&client.private_key)?,
-                }));
             }
             Ok(config)
         }
@@ -855,28 +819,6 @@ mod hardware {
                     .await;
                 }
             }
-        }
-    }
-
-    /// Gives `core-interface` the broker compiled in from `[network.mqtt]` (a development
-    /// default, empty `url` for none) and what the build supports: `tls_supported` with the
-    /// `mqtt-tls` feature, `tls_required` with LTE. Called from `main` before the driver
-    /// starts; the BLE task then restores the settings stored in flash.
-    pub fn set_mqtt_broker(
-        url: &str,
-        username: &str,
-        password: &str,
-        tls: Option<core_interface::MqttTls>,
-        tls_supported: bool,
-        tls_required: bool,
-    ) {
-        core_interface::set_mqtt_tls_support(tls_supported, tls_required);
-        if !url.is_empty() && !core_interface::set_builtin_mqtt_broker(url, username, password, tls)
-        {
-            log::error!(
-                "MQTT: the built-in broker URL '{}' is invalid, ignoring it",
-                url
-            );
         }
     }
 

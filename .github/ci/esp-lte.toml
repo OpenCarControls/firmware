@@ -1,7 +1,6 @@
-# CI only: an ESP32-S3 on WiFi and LTE (relay with LTE fallback, LAN direct on WiFi)
-# with MQTT over mTLS, so the TLS code (the `mqtt-tls` feature, off in the example
-# config) and the dual uplink are linted and built on Xtensa. ci.yml makes
-# throwaway certificates in /tmp/mqtt-certs first.
+# CI only: an ESP32-S3 on WiFi and LTE (relay with LTE fallback, LAN direct on WiFi),
+# so the TLS code (the `mqtt-tls` feature, which LTE requires) and the dual uplink are
+# linted and built on Xtensa. The broker is set over BLE: nothing to compile in.
 # ==============================================
 #    OPEN CAR INTERFACE - BUILD CONFIGURATION
 # ==============================================
@@ -106,20 +105,4 @@ enabled = false
 port = 23
 
 [network.mqtt]
-# Use mqtt:// for basic auth (plain TCP). Use mqtts:// for mTLS.
-broker_url = "mqtts://broker.example.com"
-# Names this device's MQTT topics, and the app learns it over BLE: give each device its own.
-
-# Specify the type of authentication to the broker.
-# - `basic` is for username/password combo (no certs needed)
-# - `mtls` is for using mTLS with certificates
-auth_mode = "mtls"
-
-# Basic authentication configuration
-username = "user"
-password = "password"
-
-# mTLS authentication configuration (only used when auth_mode = "mtls")
-ca_cert_file = "/tmp/mqtt-certs/ca.pem"
-client_cert_file = "/tmp/mqtt-certs/device.pem"
-client_key_file = "/tmp/mqtt-certs/device.key"
+tls_support = true

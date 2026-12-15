@@ -165,6 +165,6 @@ The two sectors before them (the "access range") hold the owner's CAN read-write
 
 The two sectors before the approval hold the count of short boots for the [bond reset by power-cycling](#bond-reset-by-power-cycling) (a single `u8`). It has its own range so that a write failing on it (which erases that range) can never touch the bonds or the approval.
 
-The four sectors before the short-boot count hold the [MQTT broker settings](mqtt-relay.md#broker-settings) a phone set over BLE (`encode_mqtt_broker()`, with the broker's password and the client key), in chunks of 1 KB and a count written last, restored before the BLE stack starts (which also lets the MQTT driver start) and rewritten whole on each change (`mqtt_broker_to_store()`). The bond reset by power-cycling erases them too. The PC board keeps them in `[hardware.pc] mqtt_broker_file`.
+The four sectors before the short-boot count hold the [MQTT broker settings](mqtt-relay.md#broker-settings) a phone set over BLE (`encode_mqtt_broker()`, with the broker's password), in chunks of 1 KB and a count written last, restored before the BLE stack starts (which also lets the MQTT driver start) and rewritten whole on each change (`mqtt_broker_to_store()`). The bond reset by power-cycling erases them too. The PC board keeps them in `[hardware.pc] mqtt_broker_file`.
 
 **Current caveat:** persistence uses fixed end-of-flash regions (last ten sectors), not dedicated partitions. Move to partition-table-backed regions when the OTA partition layout is introduced.

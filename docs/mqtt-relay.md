@@ -39,13 +39,13 @@ SNTP and the network's time aren't authenticated. A wrong clock can only make th
 
 ## Broker settings
 
-The broker is set from the app over BLE, so nothing about it has to be compiled in (the contracts' [`docs/mqtt-relay.md`](https://github.com/OpenCarControls/contracts/blob/main/docs/mqtt-relay.md), "Broker settings"). `core-interface`'s `mqtt_broker.rs` holds the settings; the board drivers only read them.
+The broker is set from the app over BLE, and only there: nothing about it is compiled in, and the relay stays off until a phone sets one (the contracts' [`docs/mqtt-relay.md`](https://github.com/OpenCarControls/contracts/blob/main/docs/mqtt-relay.md), "Broker settings"). `core-interface`'s `mqtt_broker.rs` holds the settings; the board drivers only read them.
 
-*   **Commands.** `SetMqttBrokerCommand`, `SetMqttClientCertificateCommand` and `ClearMqttBrokerCommand` are handled by the BLE dispatcher, from a phone validated for the identified car only (`REJECTED_NOT_VALIDATED` otherwise). The secure channel drops them like every system command. Anything invalid (the URL, a size over `[mqtt.broker_settings]`, a certificate or key that isn't DER, a missing or extra trust mode, `mqtt://` on a build with LTE, `mqtts://` on a build without TLS) is refused with a `MqttBrokerRefusal` and changes nothing. Whether the client key matches its certificate shows when connecting (`TLS_FAILED`).
-*   **Applied at once.** Valid settings are stored and the driver reconnects with them, without a reboot and without trying them first. It waits until they have stayed the same for 1.5 s (`MQTT_BROKER_SETTLE`), since one save in the app is two commands (the broker, then its client certificate). The app follows `SystemState.mqtt_broker` (sent with the access state over BLE, when it changes and every 5 s) to see whether they work.
-*   **Built-in broker.** `[network.mqtt] broker_url` is now a development default, used while nothing is set over BLE (`MQTT_BROKER_SOURCE_BUILT_IN`). Leave it empty for none: the relay then stays off until the app sets a broker.
-*   **Stored.** ESP: in their own four flash sectors, before the short-boot count (see [BLE](ble.md#persistence-power-cycle)), as chunks and a count, rewritten on each change. PC: in `[hardware.pc] mqtt_broker_file` (hex, owner-readable only). They hold the broker's password and the client key, which are never reported back or logged.
-*   **Cleared** by `ClearMqttBrokerCommand` (back to the built-in broker), by the bond reset by power-cycling, and by erasing the flash.
+*   **Commands.** `SetMqttBrokerCommand` and `ClearMqttBrokerCommand` are handled by the BLE dispatcher, from a phone validated for the identified car only (`REJECTED_NOT_VALIDATED` otherwise). The secure channel drops them like every system command. Anything invalid (the URL, a size over `[mqtt.broker_settings]`, a CA certificate that isn't DER, a missing or extra trust mode, `mqtt://` on a build with LTE, `mqtts://` on a build without TLS) is refused with a `MqttBrokerRefusal` and changes nothing.
+*   **No client certificate.** mTLS was removed: the device logs in with a username and password, or nothing, and presents no certificate. The deprecated `SetMqttClientCertificateCommand` is refused (`FAILED`). Settings stored by firmware with mTLS (format version 1) read as none: set the broker again from the app.
+*   **Applied at once.** Valid settings are stored and the driver reconnects with them, without a reboot and without trying them first. It waits until they have stayed the same for 1.5 s (`MQTT_BROKER_SETTLE`), so settings changed several times in a row make one reconnection. The app follows `SystemState.mqtt_broker` (sent with the access state over BLE, when it changes and every 5 s) to see whether they work.
+*   **Stored.** ESP: in their own four flash sectors, before the short-boot count (see [BLE](ble.md#persistence-power-cycle)), as chunks and a count, rewritten on each change. PC: in `[hardware.pc] mqtt_broker_file` (hex, owner-readable only). They hold the broker's password, which is never reported back or logged.
+*   **Cleared** by `ClearMqttBrokerCommand` (the relay turns off), by the bond reset by power-cycling, and by erasing the flash.
 *   **Status.** The driver reports each connection's outcome (`MqttBrokerConnection`): no network, connecting, connected, unreachable (DNS, TCP, or a broker that stopped answering), certificate not trusted, another TLS failure, login refused (CONNACK "bad user name or password" or "not authorized"), or refused (another CONNACK reason, or the subscription refused by the ACL). A failure stays reported while it retries.
 
 ### Trusting the broker
@@ -62,73 +62,22 @@ The verify callback needs `mbedtls-rs` 0.4: 0.2 had none in its API.
 
 ## Configuration
 
-`[network.mqtt]` in `config.toml`:
+`[network.mqtt]` in `config.toml` has one key:
 
 ```toml
 [network.mqtt]
-broker_url = ""                              # none: set it from the app. Or a development default:
-# broker_url = "mqtt://192.168.0.100:1883"   # or mqtts://broker.example.com (port 8883 unless given)
-tls_support = true                          # ESP: build TLS in (about 540 KB). Required with LTE.
-auth_mode  = "basic"                        # none, basic or mtls
-username   = "my-car"                       # auth_mode = "basic"
-password   = "secret"
-
-# TLS (mqtts://)
-ca_cert_file     = "certs/ca.pem"           # the CA the broker's certificate chains to
-client_cert_file = "certs/my-car.pem"       # auth_mode = "mtls": this device's certificate
-client_key_file  = "certs/my-car.key"       # its private key, unencrypted
+tls_support = true   # ESP: build TLS in (about 540 KB). Required with LTE.
 ```
 
-TLS and broker authentication are optional hardening, not the security model: they keep strangers off your broker and hide from the network which phones talk to the device. Every combination works on WiFi:
+The broker, its login and how to trust its certificate are set from the app (Settings > MQTT broker), never compiled in. xtask warns about the keys of the old built-in broker if a `config.toml` still has them (`broker_url`, `auth_mode`, `username`, `password`, `ca_cert_file`, `client_cert_file`, `client_key_file`, `client_id`) and ignores them.
 
-| `broker_url` | `auth_mode` | What the device does |
-|---|---|---|
-| `mqtt://` | `none` | Plain TCP, no credentials. |
-| `mqtt://` | `basic` | Plain TCP with the username and password, which the network can see. xtask notes it. |
-| `mqtts://` | `none` / `basic` | TLS, verifies the broker, then sends the username and password (if any) inside TLS. |
-| `mqtts://` | `mtls` | TLS, verifies the broker, presents its certificate. `username` and `password` are ignored and not compiled in. |
+TLS and broker authentication are optional hardening, not the security model: they keep strangers off your broker and hide from the network which phones talk to the device. On WiFi, `mqtt://` and `mqtts://` both work, with a username and password or none; with `mqtt://` the network sees the password. A build with LTE requires TLS: xtask refuses `tls_support = false` there, and the device refuses a `mqtt://` broker set over BLE.
 
-A build with LTE requires TLS: xtask refuses `tls_support = false` and a `mqtt://` built-in broker there, and the device refuses a `mqtt://` broker set over BLE.
-
-xtask refuses `mtls` with a `mqtt://` URL, an unknown `auth_mode`, a malformed URL, and a `mqtts://` URL without `ca_cert_file`, and checks that every file it needs exists. Paths are relative to the firmware directory (`certs/` is gitignored) or absolute. All files are PEM; the CA file and the certificate file may hold a chain. `client_id` is no longer used (xtask warns if it is still set).
-
-Use the broker's DNS name in `broker_url`, the name its certificate is issued for. The device resolves it over DNS, on WiFi and on LTE.
-
-## Where the certificates live
-
-Set over BLE, the CA and the client certificate and key are stored in flash (DER), see "Broker settings". The built-in broker's PEM files are compiled into the image (`MQTT_TLS` in the generated `main.rs`, a `core_interface::MqttTls`). Either way, anyone who can read the device's flash can read the client key, so give each device its own certificate, and revoke it at the broker (by removing its ACL entry) if a device is lost. Most brokers only need a username and password.
-
-## Making certificates
-
-Use your own CA, not a public one: the broker should trust only certificates you issued. ECDSA P-256 keys are much faster than RSA on the ESP. With OpenSSL:
-
-```bash
-mkdir -p certs && cd certs
-
-# The CA. Keep ca.key offline: whoever has it can mint certificates for your broker.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout ca.key -out ca.pem -days 3650 -subj "/CN=Open Car Controls CA" \
-  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
-
-# The broker: its DNS name in the subjectAltName.
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout broker.key -out broker.csr -subj "/CN=broker.example.com"
-openssl x509 -req -in broker.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 \
-  -extfile <(printf "subjectAltName=DNS:broker.example.com\nextendedKeyUsage=serverAuth") \
-  -out broker.pem
-
-# One per device: the CN is the broker username, e.g. the device key ID.
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout my-car.key -out my-car.csr -subj "/CN=my-car"
-openssl x509 -req -in my-car.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 \
-  -extfile <(printf "extendedKeyUsage=clientAuth") -out my-car.pem
-```
-
-Make one for each phone the same way (CN `phone-<name>`, see the app's docs).
+Use the broker's DNS name in its URL, the name its certificate is issued for. The device resolves it over DNS, on WiFi and on LTE.
 
 ## Broker setup
 
-Any MQTT 5 broker works. The simplest is a Mosquitto container on your network with a password file, or Home Assistant's Mosquitto add-on with a user for the device and one per phone.
+Any MQTT 5 broker works. The simplest is a Mosquitto container on your network with a password file, or Home Assistant's Mosquitto add-on with a user for the device and one per phone. For TLS, give the broker a certificate from a public authority (Let's Encrypt), or your own; the app offers to trust a self-signed one by its key. The broker must not require client certificates: neither the device nor the app presents one.
 
 A broker that others can reach should keep each client to its own topics. A Mosquitto ACL (`acl_file`), with one user per device (its device key ID, which the app shows) and per phone:
 
@@ -146,16 +95,13 @@ topic read  opencar/1e1c177be4a37ca2c0ea/c/6c9a288323521dc27247
 topic read  opencar/1e1c177be4a37ca2c0ea/state
 ```
 
-With mTLS, have Mosquitto take the username from the certificate (`mosquitto.conf`):
+With TLS and passwords (`mosquitto.conf`):
 
 ```conf
 listener 8883
-cafile   /etc/mosquitto/certs/ca.pem
 certfile /etc/mosquitto/certs/broker.pem
 keyfile  /etc/mosquitto/certs/broker.key
-tls_version tlsv1.2
-require_certificate true
-use_identity_as_username true
+password_file /etc/mosquitto/passwd
 allow_anonymous false
 acl_file /etc/mosquitto/acl
 ```
@@ -178,13 +124,13 @@ mosquitto_sub -h 192.168.0.100 -u phone-michael -P secret -t 'opencar/1e1c177be4
 
 *   **ESP:** MbedTLS through `mbedtls-rs` 0.4, from its prebuilt libraries with software crypto (no chip feature, so it doesn't depend on esp-hal). It is behind `board-esp`'s `mqtt-tls` feature, which xtask turns on for every build with an uplink unless `tls_support = false`: it adds about 540 KB of flash. The handshake allocates its buffers from the heap (two 16 KB records plus the handshake state), each in one piece, so a fragmented heap can fail it with more than that free in total. The device logs the free heap and the largest block it can allocate after each handshake and each failure (`MQTT: TLS established, … B heap free, … B in one block`). A handshake during which any allocation failed is reported as `OUT_OF_MEMORY`, whatever MbedTLS returns: besides `MBEDTLS_ERR_SSL_ALLOC_FAILED`, running out while copying the broker's chain shows up as an untrusted certificate. The device knows through esp-alloc's allocation hook (`alloc-hooks`). after three in a row the device restarts, writing what it still has to store first, since on the ESP32-C3 a fragmented heap was seen to fail every later handshake until a reset. TLS 1.2 and 1.3 are offered. RISC-V builds (ESP32-C3/C6) need Rust 1.100 or newer: `mbedtls-rs` uses `wcslen`, which older `compiler_builtins` lack, and xtask stops an older build with a message.
 *   **PC:** rustls with ring, always built in.
-*   Both log a failed handshake with its reason (on the ESP, MbedTLS's verify flags), report it to the app, and retry like any other failed connection. Bad TLS settings (a certificate that doesn't parse) are reported as `TLS_FAILED` and retried, never replaced by plain TCP. With TLS 1.3, a broker that wants a client certificate rejects a missing one only after the client has finished its side of the handshake, so the device sees an established TLS session and then a refused or dropped MQTT CONNECT, reported as `UNREACHABLE` rather than `TLS_FAILED`.
+*   Both log a failed handshake with its reason (on the ESP, MbedTLS's verify flags), report it to the app, and retry like any other failed connection. Bad TLS settings (a CA certificate that doesn't parse) are reported as `TLS_FAILED` and retried, never replaced by plain TCP. A broker that requires a client certificate refuses the device. With TLS 1.3 it does so only after the client has finished its side of the handshake, so the device sees an established TLS session and then a refused or dropped MQTT CONNECT, reported as `UNREACHABLE` rather than `TLS_FAILED`.
 *   The secure channel's own cost (Noise, ChaCha20-Poly1305, BLAKE2s, protobuf) is shared with the LAN; the relay adds only its driver.
 *   The TCP and TLS stacks get their randomness from the hardware RNG, which is a true random source while the radio runs (BLE always does).
 
 ## Limits
 
-*   **Certificate dates aren't checked on the ESP.** It has no clock when it first connects (the [wall clock](#wall-clock) may come later, or never on LTE), and the prebuilt MbedTLS is built without date checks, so an expired or not-yet-valid certificate is accepted (chain, signature and hostname are still checked). Revoke a certificate at the broker (its ACL entry), not by letting it expire. This only matters for who may use the broker: what reaches the car is decided by the secure channel. Checking dates would need MbedTLS built from source with its `hook-wall-clock` feature, fed by the wall clock. The PC checks dates.
+*   **Certificate dates aren't checked on the ESP.** It has no clock when it first connects (the [wall clock](#wall-clock) may come later, or never on LTE), and the prebuilt MbedTLS is built without date checks, so an expired or not-yet-valid certificate is accepted (chain, signature and hostname are still checked). This only matters for whether the device talks to the right broker: what reaches the car is decided by the secure channel. Checking dates would need MbedTLS built from source with its `hook-wall-clock` feature, fed by the wall clock. The PC checks dates.
 *   **No hardware crypto on the ESP:** MbedTLS's hardware hooks need a newer esp-hal, held back until esp-radio supports it. A handshake takes noticeably longer than on a PC; it happens once per connection.
 *   **No session resumption:** each reconnect does a full handshake.
 *   **Flash size:** the prebuilt libraries carry features the device doesn't use (DTLS, a TLS server, X.509 writing). A from-source build with only the client parts would be much smaller, but needs a C cross-compiler in the build.

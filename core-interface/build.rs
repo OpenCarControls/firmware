@@ -531,17 +531,11 @@ fn generate_broker_settings_constants() -> Result<()> {
              /// Longest password, in bytes.\n\
              pub const MQTT_MAX_PASSWORD_BYTES: usize = {};\n\
              /// Longest CA certificate (DER), in bytes.\n\
-             pub const MQTT_MAX_CA_CERTIFICATE_BYTES: usize = {};\n\
-             /// Longest client certificate (DER), in bytes.\n\
-             pub const MQTT_MAX_CLIENT_CERTIFICATE_BYTES: usize = {};\n\
-             /// Longest client private key (DER), in bytes.\n\
-             pub const MQTT_MAX_CLIENT_PRIVATE_KEY_BYTES: usize = {};\n",
+             pub const MQTT_MAX_CA_CERTIFICATE_BYTES: usize = {};\n",
             int("max_url_bytes"),
             int("max_username_bytes"),
             int("max_password_bytes"),
             int("max_ca_certificate_bytes"),
-            int("max_client_certificate_bytes"),
-            int("max_client_private_key_bytes"),
         ),
     )
 }

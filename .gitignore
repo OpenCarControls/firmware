@@ -20,9 +20,9 @@ target
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Certificate files
+# Certificate files (the MQTT broker is no longer compiled in; kept so old local ones stay out of git)
 certs/*
-!certs/.gitkeep
+
 
 # User-specific build configuration (use config.toml.example as a template)
 config.toml

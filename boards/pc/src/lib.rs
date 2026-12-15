@@ -139,6 +139,7 @@ pub async fn system_command_task() {
                 // Deprecated: dropped by core-interface, never forwarded here.
             }
             // Handled by core-interface's BLE dispatcher, never forwarded here.
+            #[allow(deprecated)]
             Some(core_interface::proto::system_command::Action::ListPairedPhones(_))
             | Some(core_interface::proto::system_command::Action::SetCanReadWriteApproval(_))
             | Some(core_interface::proto::system_command::Action::SetCanDevWriteUnlock(_))

@@ -41,7 +41,7 @@ mod hardware {
         run_mcp2515_loop, run_twai_loop,
     };
 
-    pub use network::{NetStack, can_logger_task, init_wifi, mqtt_driver_task, set_mqtt_broker};
+    pub use network::{NetStack, can_logger_task, init_wifi, mqtt_driver_task};
 
     #[cfg(feature = "lan")]
     pub use super::lan::start_lan;

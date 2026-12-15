@@ -2,10 +2,10 @@
 //! settings"): where the board's MQTT driver connects, with which login, and how it trusts
 //! the broker's certificate.
 //!
-//! A validated phone sets them over BLE (`SetMqttBrokerCommand`,
-//! `SetMqttClientCertificateCommand`, `ClearMqttBrokerCommand`, handled by the dispatcher).
-//! The broker compiled into the firmware from `[network.mqtt]` is only a development
-//! default, used while none is set ([`set_builtin_mqtt_broker`]).
+//! A validated phone sets them over BLE (`SetMqttBrokerCommand`, `ClearMqttBrokerCommand`,
+//! handled by the dispatcher). That is the only way: no broker is compiled into the
+//! firmware, so the relay is off until a phone sets one. There is no client certificate
+//! (mTLS was removed): the device logs in with a username and password, or nothing.
 //!
 //! The board's driver stays dumb: it waits for [`mqtt_broker_ready`], takes
 //! [`mqtt_broker`] on each connection, reports how it went with
@@ -13,7 +13,7 @@
 //! board persists [`mqtt_broker_to_store`] and gives it back with [`restore_mqtt_broker`]
 //! at boot.
 //!
-//! The password and the client private key are write-only: never reported, never logged.
+//! The password is write-only: never reported, never logged.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -29,37 +29,10 @@ use crate::proto;
 
 include!(concat!(env!("OUT_DIR"), "/broker_settings.rs"));
 
-/// Format version of [`encode_mqtt_broker`]; an unknown one reads as no settings.
-const BROKER_FORMAT_VERSION: u8 = 1;
-
-/// Certificate or key bytes: PEM compiled into the firmware (the built-in broker), or DER
-/// set over BLE.
-#[derive(Clone, PartialEq, Eq)]
-pub enum MqttCertBytes {
-    /// PEM text, from `config.toml` through xtask.
-    Pem(&'static [u8]),
-    /// DER, set over BLE.
-    Der(Vec<u8>),
-}
-
-impl core::fmt::Debug for MqttCertBytes {
-    // Only the length: this may be a private key.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Pem(b) => write!(f, "Pem({} bytes)", b.len()),
-            Self::Der(b) => write!(f, "Der({} bytes)", b.len()),
-        }
-    }
-}
-
-impl MqttCertBytes {
-    fn len(&self) -> usize {
-        match self {
-            Self::Pem(b) => b.len(),
-            Self::Der(b) => b.len(),
-        }
-    }
-}
+/// Format version of [`encode_mqtt_broker`]; an unknown one reads as no settings. Version
+/// 1 (firmware with mTLS) also held a client certificate and key: it reads as no settings,
+/// so the phone sets the broker again.
+const BROKER_FORMAT_VERSION: u8 = 2;
 
 /// How the device trusts the broker's TLS certificate. There is no mode without
 /// verification.
@@ -68,27 +41,11 @@ pub enum MqttTrust {
     /// The certificate chains to one of the public roots the board ships with, and names
     /// the host.
     PublicRoots,
-    /// The certificate chains to this CA, and names the host.
-    Ca(MqttCertBytes),
+    /// The certificate chains to this CA (DER), and names the host.
+    Ca(Vec<u8>),
     /// The SHA-256 of the certificate's DER SubjectPublicKeyInfo. Neither the chain nor
     /// the name is checked.
     PinnedKey([u8; 32]),
-}
-
-/// The device's own certificate and key, for mTLS.
-#[derive(Clone, PartialEq, Eq)]
-pub struct MqttClientIdentity {
-    pub certificate: MqttCertBytes,
-    pub private_key: MqttCertBytes,
-}
-
-impl core::fmt::Debug for MqttClientIdentity {
-    // Never prints the key.
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MqttClientIdentity")
-            .field("certificate", &self.certificate.len())
-            .finish_non_exhaustive()
-    }
 }
 
 /// The broker the MQTT driver connects to.
@@ -104,8 +61,6 @@ pub struct MqttBroker {
     pub password: String,
     /// `None` for `mqtt://` (plain TCP), set for `mqtts://`.
     pub trust: Option<MqttTrust>,
-    /// mTLS, `mqtts://` only.
-    pub client: Option<MqttClientIdentity>,
 }
 
 impl MqttBroker {
@@ -116,29 +71,19 @@ impl MqttBroker {
 }
 
 impl core::fmt::Debug for MqttBroker {
-    // Never prints the password or the key.
+    // Never prints the password.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MqttBroker")
             .field("url", &self.url)
             .field("username", &self.username)
             .field("tls", &self.tls())
-            .field("mtls", &self.client.is_some())
             .finish_non_exhaustive()
     }
 }
 
-struct BrokerSettings {
-    /// From `config.toml`, used while nothing is set over BLE.
-    built_in: Option<MqttBroker>,
-    /// Set over BLE.
-    stored: Option<MqttBroker>,
-}
-
-static SETTINGS: Mutex<CriticalSectionRawMutex, RefCell<BrokerSettings>> =
-    Mutex::new(RefCell::new(BrokerSettings {
-        built_in: None,
-        stored: None,
-    }));
+/// The broker set over BLE, `None` while there is none (the relay is off).
+static SETTINGS: Mutex<CriticalSectionRawMutex, RefCell<Option<MqttBroker>>> =
+    Mutex::new(RefCell::new(None));
 
 /// Bumped whenever the broker the driver should use changes.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -164,52 +109,16 @@ fn changed() {
 
 /// Which TLS the board can do: `supported` when the firmware has TLS (`mqtts://`),
 /// `required` when the device has LTE, so only a `mqtts://` broker is accepted. Called once
-/// at boot, before [`set_builtin_mqtt_broker`].
+/// at boot, before [`restore_mqtt_broker`].
 pub fn set_mqtt_tls_support(supported: bool, required: bool) {
     TLS_SUPPORTED.store(supported, Ordering::Relaxed);
     TLS_REQUIRED.store(required, Ordering::Relaxed);
 }
 
-/// The broker compiled into the firmware (`[network.mqtt]`), a development default used
-/// while none is set over BLE. `tls` is `Some` for a `mqtts://` URL: the CA it trusts and
-/// the client certificate, in PEM. Returns `false` (and uses no built-in broker) if the URL
-/// doesn't parse.
-pub fn set_builtin_mqtt_broker(
-    url: &str,
-    username: &str,
-    password: &str,
-    tls: Option<crate::MqttTls>,
-) -> bool {
-    let Some((tls_url, host, port)) = parse_broker_url(url) else {
-        return false;
-    };
-    if tls_url != tls.is_some() {
-        return false;
-    }
-    let broker = MqttBroker {
-        url: url.into(),
-        host,
-        port,
-        username: username.into(),
-        password: password.into(),
-        trust: tls.map(|t| MqttTrust::Ca(MqttCertBytes::Pem(t.ca_pem))),
-        client: tls.and_then(|t| t.client).map(|c| MqttClientIdentity {
-            certificate: MqttCertBytes::Pem(c.cert_pem),
-            private_key: MqttCertBytes::Pem(c.key_pem),
-        }),
-    };
-    SETTINGS.lock(|s| s.borrow_mut().built_in = Some(broker));
-    changed();
-    true
-}
-
-/// The broker to connect to: the one set over BLE, else the built-in one. `None` while
-/// there is none (the relay is off).
+/// The broker to connect to: the one set over BLE. `None` while there is none (the relay
+/// is off).
 pub fn mqtt_broker() -> Option<MqttBroker> {
-    SETTINGS.lock(|s| {
-        let s = s.borrow();
-        s.stored.clone().or_else(|| s.built_in.clone())
-    })
+    SETTINGS.lock(|s| s.borrow().clone())
 }
 
 /// Changes whenever [`mqtt_broker`] does: the driver compares it with the one it connected
@@ -223,9 +132,9 @@ pub async fn mqtt_broker_changed() {
     CHANGED.wait().await
 }
 
-/// How long new settings must stay unchanged before the driver reconnects to them. One
-/// save in the app is two commands (the broker, then its client certificate), and a
-/// handshake begun between them would only be dropped.
+/// How long new settings must stay unchanged before the driver reconnects to them, so
+/// settings changed several times in a row make one reconnection, not handshakes that are
+/// dropped.
 pub const MQTT_BROKER_SETTLE: embassy_time::Duration = embassy_time::Duration::from_millis(1500);
 
 /// Waits until [`mqtt_broker`] has stayed the same for [`MQTT_BROKER_SETTLE`]. For the
@@ -247,7 +156,7 @@ pub async fn mqtt_broker_settled() {
 }
 
 /// Waits until the board restored the stored settings ([`restore_mqtt_broker`]), so the
-/// driver doesn't connect to the built-in broker first.
+/// driver doesn't report the relay as off before it knows.
 pub async fn mqtt_broker_ready() {
     while !READY.load(Ordering::Acquire) {
         READY_SIGNAL.wait().await;
@@ -263,16 +172,14 @@ pub fn set_mqtt_broker_connection(connection: proto::MqttBrokerConnection) {
     }
 }
 
-/// What the app reads back (`SystemState.mqtt_broker`). Never the password or the key.
+/// What the app reads back (`SystemState.mqtt_broker`). Never the password.
 pub fn mqtt_broker_state() -> proto::MqttBrokerState {
-    let (source, broker) = SETTINGS.lock(|s| {
-        let s = s.borrow();
-        match (&s.stored, &s.built_in) {
-            (Some(b), _) => (proto::MqttBrokerSource::SetOverBle, Some(b.clone())),
-            (None, Some(b)) => (proto::MqttBrokerSource::BuiltIn, Some(b.clone())),
-            (None, None) => (proto::MqttBrokerSource::None, None),
-        }
-    });
+    let broker = mqtt_broker();
+    let source = if broker.is_some() {
+        proto::MqttBrokerSource::SetOverBle
+    } else {
+        proto::MqttBrokerSource::None
+    };
     let connection = if broker.is_none() {
         proto::MqttBrokerConnection::NotConfigured as i32
     } else {
@@ -289,14 +196,10 @@ pub fn mqtt_broker_state() -> proto::MqttBrokerState {
         let (kind, fingerprint) = match &b.trust {
             None => (proto::MqttBrokerTrustKind::None, None),
             Some(MqttTrust::PublicRoots) => (proto::MqttBrokerTrustKind::PublicRoots, None),
-            Some(MqttTrust::Ca(MqttCertBytes::Der(der))) => (
+            Some(MqttTrust::Ca(der)) => (
                 proto::MqttBrokerTrustKind::CaCertificate,
                 Some(Sha256::digest(der).to_vec()),
             ),
-            // A built-in PEM CA: no fingerprint to compare with the phone's.
-            Some(MqttTrust::Ca(MqttCertBytes::Pem(_))) => {
-                (proto::MqttBrokerTrustKind::CaCertificate, None)
-            }
             Some(MqttTrust::PinnedKey(hash)) => (
                 proto::MqttBrokerTrustKind::PinnedPublicKey,
                 Some(hash.to_vec()),
@@ -307,7 +210,6 @@ pub fn mqtt_broker_state() -> proto::MqttBrokerState {
         state.password_set = Some(!b.password.is_empty());
         state.trust_kind = Some(kind as i32);
         state.trust_fingerprint = fingerprint;
-        state.client_certificate_set = Some(b.client.is_some());
     }
     state
 }
@@ -337,15 +239,13 @@ impl BrokerError {
                 R::InvalidTrust => {
                     "command rejected: mqtts:// needs a trust mode, mqtt:// takes none"
                 }
-                R::InvalidCertificate => "command rejected: the certificate is invalid",
+                R::InvalidCertificate => "command rejected: the CA certificate is invalid",
                 R::InvalidPinnedKey => "command rejected: the pinned key hash must be 32 bytes",
-                R::InvalidPrivateKey => "command rejected: the private key is invalid",
-                R::NoTlsBroker => {
-                    "command rejected: a client certificate needs a mqtts:// broker set over BLE"
-                }
                 R::InvalidLogin => "command rejected: the username or the password is too long",
                 R::StorageFailed => "command failed: the settings couldn't be stored",
-                R::Unspecified => "command rejected",
+                // Deprecated with the client certificate: never sent.
+                #[allow(deprecated)]
+                R::InvalidPrivateKey | R::NoTlsBroker | R::Unspecified => "command rejected",
             },
         }
     }
@@ -366,7 +266,7 @@ fn refused(reason: proto::MqttBrokerRefusalReason) -> BrokerError {
 }
 
 /// Checks `cmd` and turns it into a broker, keeping `previous`'s password when `cmd` has
-/// none, and its client certificate. Pure: no global state.
+/// none. Pure: no global state.
 fn broker_from_command(
     cmd: &proto::SetMqttBrokerCommand,
     previous: Option<&MqttBroker>,
@@ -402,19 +302,13 @@ fn broker_from_command(
             if der.len() > MQTT_MAX_CA_CERTIFICATE_BYTES || certificate_spki(der).is_none() {
                 return Err(refused(R::InvalidCertificate));
             }
-            Some(MqttTrust::Ca(MqttCertBytes::Der(der.clone())))
+            Some(MqttTrust::Ca(der.clone()))
         }
         (true, Some(Mode::PinnedPublicKeySha256(hash))) => Some(MqttTrust::PinnedKey(
             hash.as_slice()
                 .try_into()
                 .map_err(|_| refused(R::InvalidPinnedKey))?,
         )),
-    };
-    // A client certificate only goes with TLS, and with settings set over BLE.
-    let client = if tls {
-        previous.and_then(|p| p.client.clone())
-    } else {
-        None
     };
     Ok(MqttBroker {
         url: cmd.url.clone(),
@@ -423,42 +317,11 @@ fn broker_from_command(
         username: cmd.username.clone(),
         password,
         trust,
-        client,
     })
 }
 
-/// Checks a client certificate and key, and returns them. Both empty removes the client
-/// certificate (`Ok(None)`).
-fn client_identity_from_command(
-    cmd: &proto::SetMqttClientCertificateCommand,
-) -> Result<Option<MqttClientIdentity>, BrokerError> {
-    use proto::MqttBrokerRefusalReason as R;
-    if cmd.certificate_der.is_empty() && cmd.private_key_der.is_empty() {
-        return Ok(None);
-    }
-    if cmd.certificate_der.len() > MQTT_MAX_CLIENT_CERTIFICATE_BYTES
-        || certificate_spki(&cmd.certificate_der).is_none()
-    {
-        return Err(refused(R::InvalidCertificate));
-    }
-    // Whether the key matches the certificate shows when connecting (TLS_FAILED).
-    if cmd.private_key_der.len() > MQTT_MAX_CLIENT_PRIVATE_KEY_BYTES
-        || !is_der_sequence(&cmd.private_key_der)
-    {
-        return Err(refused(R::InvalidPrivateKey));
-    }
-    Ok(Some(MqttClientIdentity {
-        certificate: MqttCertBytes::Der(cmd.certificate_der.clone()),
-        private_key: MqttCertBytes::Der(cmd.private_key_der.clone()),
-    }))
-}
-
-fn stored_broker() -> Option<MqttBroker> {
-    SETTINGS.lock(|s| s.borrow().stored.clone())
-}
-
 fn replace_stored(broker: Option<MqttBroker>) {
-    SETTINGS.lock(|s| s.borrow_mut().stored = broker);
+    SETTINGS.lock(|s| *s.borrow_mut() = broker);
     TO_STORE.signal(encode_mqtt_broker());
     set_mqtt_broker_connection(proto::MqttBrokerConnection::Connecting);
     changed();
@@ -474,7 +337,7 @@ pub(crate) fn set_mqtt_broker(
     }
     let broker = broker_from_command(
         cmd,
-        stored_broker().as_ref(),
+        mqtt_broker().as_ref(),
         TLS_SUPPORTED.load(Ordering::Relaxed),
         TLS_REQUIRED.load(Ordering::Relaxed),
     )?;
@@ -487,32 +350,16 @@ pub(crate) fn clear_mqtt_broker(source_device_id: &[u8]) -> Result<(), BrokerErr
     if !crate::phone_trust::is_phone_validated(source_device_id) {
         return Err(BrokerError::NotValidated);
     }
-    if stored_broker().is_some() {
+    if mqtt_broker().is_some() {
         replace_stored(None);
     }
     Ok(())
 }
 
-/// `SetMqttClientCertificateCommand` from `source_device_id`.
-pub(crate) fn set_mqtt_client_certificate(
-    source_device_id: &[u8],
-    cmd: &proto::SetMqttClientCertificateCommand,
-) -> Result<(), BrokerError> {
-    if !crate::phone_trust::is_phone_validated(source_device_id) {
-        return Err(BrokerError::NotValidated);
-    }
-    let Some(mut broker) = stored_broker().filter(|b| b.tls()) else {
-        return Err(refused(proto::MqttBrokerRefusalReason::NoTlsBroker));
-    };
-    broker.client = client_identity_from_command(cmd)?;
-    replace_stored(Some(broker));
-    Ok(())
-}
-
-/// Forgets the settings set over BLE, for the bond reset: the device goes back to the
-/// built-in broker. The board erases what it stored itself.
+/// Forgets the settings set over BLE, for the bond reset: the relay turns off. The board
+/// erases what it stored itself.
 pub fn clear_mqtt_broker_settings() {
-    SETTINGS.lock(|s| s.borrow_mut().stored = None);
+    SETTINGS.lock(|s| *s.borrow_mut() = None);
     changed();
 }
 
@@ -544,11 +391,10 @@ fn take_string(rest: &mut &[u8]) -> Option<String> {
 }
 
 /// The settings set over BLE, in the format the board stores: version, URL, username,
-/// password, trust (kind, then its bytes), then the client certificate and key (empty when
-/// there is none), each with a 2-byte length. Empty when nothing is set over BLE. Holds the
-/// password and the private key: the board keeps it in its own flash only.
+/// password, trust (kind, then its bytes), each variable field with a 2-byte length. Empty
+/// when nothing is set over BLE. Holds the password: the board keeps it in its own flash only.
 pub fn encode_mqtt_broker() -> Vec<u8> {
-    let Some(b) = stored_broker() else {
+    let Some(b) = mqtt_broker() else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(64 + b.url.len());
@@ -559,28 +405,13 @@ pub fn encode_mqtt_broker() -> Vec<u8> {
     match &b.trust {
         None => out.push(0),
         Some(MqttTrust::PublicRoots) => out.push(1),
-        Some(MqttTrust::Ca(MqttCertBytes::Der(der))) => {
+        Some(MqttTrust::Ca(der)) => {
             out.push(2);
             push_bytes(&mut out, der);
         }
-        // Only the built-in broker has PEM, and it isn't stored.
-        Some(MqttTrust::Ca(MqttCertBytes::Pem(_))) => return Vec::new(),
         Some(MqttTrust::PinnedKey(hash)) => {
             out.push(3);
             out.extend_from_slice(hash);
-        }
-    }
-    match &b.client {
-        Some(MqttClientIdentity {
-            certificate: MqttCertBytes::Der(cert),
-            private_key: MqttCertBytes::Der(key),
-        }) => {
-            push_bytes(&mut out, cert);
-            push_bytes(&mut out, key);
-        }
-        _ => {
-            push_bytes(&mut out, &[]);
-            push_bytes(&mut out, &[]);
         }
     }
     out
@@ -598,21 +429,13 @@ fn decode_mqtt_broker(bytes: &[u8]) -> Option<MqttBroker> {
     let trust = match take(&mut rest, 1)?[0] {
         0 => None,
         1 => Some(MqttTrust::PublicRoots),
-        2 => Some(MqttTrust::Ca(MqttCertBytes::Der(
-            take_bytes(&mut rest)?.to_vec(),
-        ))),
+        2 => Some(MqttTrust::Ca(take_bytes(&mut rest)?.to_vec())),
         3 => Some(MqttTrust::PinnedKey(take(&mut rest, 32)?.try_into().ok()?)),
         _ => return None,
     };
     if trust.is_some() != tls {
         return None;
     }
-    let cert = take_bytes(&mut rest)?;
-    let key = take_bytes(&mut rest)?;
-    let client = (!cert.is_empty() && !key.is_empty()).then(|| MqttClientIdentity {
-        certificate: MqttCertBytes::Der(cert.to_vec()),
-        private_key: MqttCertBytes::Der(key.to_vec()),
-    });
     rest.is_empty().then_some(MqttBroker {
         url,
         host,
@@ -620,7 +443,6 @@ fn decode_mqtt_broker(bytes: &[u8]) -> Option<MqttBroker> {
         username,
         password,
         trust,
-        client,
     })
 }
 
@@ -630,7 +452,7 @@ fn decode_mqtt_broker(bytes: &[u8]) -> Option<MqttBroker> {
 pub fn restore_mqtt_broker(bytes: &[u8]) -> bool {
     let broker = decode_mqtt_broker(bytes);
     let restored = broker.is_some();
-    SETTINGS.lock(|s| s.borrow_mut().stored = broker);
+    SETTINGS.lock(|s| *s.borrow_mut() = broker);
     changed();
     READY.store(true, Ordering::Release);
     READY_SIGNAL.signal(());
@@ -650,11 +472,7 @@ pub fn try_take_mqtt_broker_to_store() -> Option<Vec<u8>> {
 
 /// Clears every setting and flag. For tests only.
 pub fn reset_mqtt_broker_for_tests() {
-    SETTINGS.lock(|s| {
-        let mut s = s.borrow_mut();
-        s.built_in = None;
-        s.stored = None;
-    });
+    SETTINGS.lock(|s| *s.borrow_mut() = None);
     READY.store(false, Ordering::Relaxed);
     TLS_SUPPORTED.store(false, Ordering::Relaxed);
     TLS_REQUIRED.store(false, Ordering::Relaxed);
@@ -722,11 +540,6 @@ fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
         return None;
     }
     Some((tag, &bytes[..end], &bytes[header..end], &bytes[end..]))
-}
-
-/// `bytes` is exactly one DER SEQUENCE.
-fn is_der_sequence(bytes: &[u8]) -> bool {
-    matches!(der_element(bytes), Some((0x30, _, _, rest)) if rest.is_empty())
 }
 
 /// The fields of an X.509 certificate in DER that are read here: its subject and its

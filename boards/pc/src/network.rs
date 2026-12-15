@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use core_interface::proto::MqttBrokerConnection as Status;
-use core_interface::{MqttBroker, MqttCertBytes, MqttClientIdentity, MqttTrust};
+use core_interface::{MqttBroker, MqttTrust};
 use rust_mqtt::{
     Bytes,
     buffer::AllocBuffer,
@@ -15,8 +15,7 @@ use rust_mqtt::{
     types::{MqttBinary, MqttString, ReasonCode, TopicFilter, TopicName},
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
 /// Adapts a non-blocking stream (a `std::net::TcpStream`, or TLS over one) to
@@ -385,26 +384,10 @@ impl ServerCertVerifier for PinnedKeyVerifier {
     }
 }
 
-fn certificates(bytes: &MqttCertBytes, what: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certs = match bytes {
-        MqttCertBytes::Pem(pem) => CertificateDer::pem_slice_iter(pem)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{what}: {e}"))?,
-        MqttCertBytes::Der(der) => vec![CertificateDer::from(der.clone())],
-    };
-    if certs.is_empty() {
-        return Err(format!("{what}: no certificate"));
-    }
-    Ok(certs)
-}
-
 /// The rustls client configuration for a `mqtts://` broker: its certificate checked
-/// against `trust`, and with a client certificate the device presents it (mTLS). There is
-/// no configuration without verification.
-fn tls_client_config(
-    trust: &MqttTrust,
-    client: Option<&MqttClientIdentity>,
-) -> Result<Arc<rustls::ClientConfig>, String> {
+/// against `trust`. There is no configuration without verification. The device presents
+/// no certificate of its own: it logs in with a username and password, or nothing.
+fn tls_client_config(trust: &MqttTrust) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -417,11 +400,9 @@ fn tls_client_config(
         }
         MqttTrust::Ca(ca) => {
             let mut roots = rustls::RootCertStore::empty();
-            for cert in certificates(ca, "CA certificate")? {
-                roots
-                    .add(cert)
-                    .map_err(|e| format!("CA certificate: {e}"))?;
-            }
+            roots
+                .add(CertificateDer::from(ca.clone()))
+                .map_err(|e| format!("CA certificate: {e}"))?;
             builder.with_root_certificates(roots)
         }
         MqttTrust::PinnedKey(pinned) => {
@@ -433,23 +414,7 @@ fn tls_client_config(
                 }))
         }
     };
-    let config = match client {
-        Some(client) => {
-            let chain = certificates(&client.certificate, "client certificate")?;
-            let key =
-                match &client.private_key {
-                    MqttCertBytes::Pem(pem) => PrivateKeyDer::from_pem_slice(pem)
-                        .map_err(|e| format!("client key: {e}"))?,
-                    MqttCertBytes::Der(der) => PrivateKeyDer::try_from(der.clone())
-                        .map_err(|e| format!("client key: {e}"))?,
-                };
-            builder
-                .with_client_auth_cert(chain, key)
-                .map_err(|e| format!("client certificate: {e}"))?
-        }
-        None => builder.with_no_client_auth(),
-    };
-    Ok(Arc::new(config))
+    Ok(Arc::new(builder.with_no_client_auth()))
 }
 
 /// Why a TLS handshake failed, for the app.
@@ -503,7 +468,7 @@ async fn tls_handshake(
 async fn connect_and_run(broker: &MqttBroker) -> Status {
     let tls_config = match &broker.trust {
         None => None,
-        Some(trust) => match tls_client_config(trust, broker.client.as_ref()) {
+        Some(trust) => match tls_client_config(trust) {
             Ok(config) => Some(config),
             Err(e) => {
                 // Never falls back to plain TCP.
