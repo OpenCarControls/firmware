@@ -11,6 +11,82 @@
 //! channel frames between the broker and `core_interface`'s relay, and reconnects from
 //! scratch on any session failure.
 
+/// TLS handshakes in a row that failed for lack of memory. On the ESP32-C3 a fragmented
+/// heap was seen to fail every later handshake until a reset, whichever the broker, so
+/// the driver restarts the device after [`TlsMemoryStreak::RESTART_AFTER`] of them.
+///
+/// Only a handshake that went through ends the streak, however its session ends later
+/// (broker gone, settings changed, moved to WiFi): it proves the heap had the memory.
+/// A failure for another reason ends it too, as those aren't "in a row".
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+struct TlsMemoryStreak {
+    failures: u8,
+}
+
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+impl TlsMemoryStreak {
+    const RESTART_AFTER: u8 = 3;
+
+    /// A TLS handshake succeeded.
+    fn handshake_done(&mut self) {
+        self.failures = 0;
+    }
+
+    /// A session failed before its handshake went through; `out_of_memory` when it
+    /// failed for lack of memory. Returns whether to restart the device.
+    fn failed(&mut self, out_of_memory: bool) -> bool {
+        if out_of_memory {
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failures = 0;
+        }
+        self.failures >= Self::RESTART_AFTER
+    }
+
+    fn failures(&self) -> u8 {
+        self.failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TlsMemoryStreak;
+
+    #[test]
+    fn three_out_of_memory_failures_in_a_row_restart() {
+        let mut streak = TlsMemoryStreak::default();
+        assert!(!streak.failed(true));
+        assert!(!streak.failed(true));
+        assert!(streak.failed(true));
+        assert_eq!(streak.failures(), 3);
+    }
+
+    #[test]
+    fn another_failure_breaks_the_streak() {
+        let mut streak = TlsMemoryStreak::default();
+        streak.failed(true);
+        streak.failed(true);
+        assert!(!streak.failed(false));
+        assert!(!streak.failed(true));
+        assert!(!streak.failed(true));
+        assert!(streak.failed(true));
+    }
+
+    /// firmware#148: two failures, a working session that ended through a settings
+    /// change, then one failure restarted the device.
+    #[test]
+    fn a_successful_handshake_ends_the_streak() {
+        let mut streak = TlsMemoryStreak::default();
+        streak.failed(true);
+        streak.failed(true);
+        streak.handshake_done();
+        assert!(!streak.failed(true));
+        assert!(!streak.failed(true));
+        assert!(streak.failed(true));
+    }
+}
+
 #[cfg(feature = "hardware")]
 mod hardware {
     use alloc::collections::VecDeque;
@@ -667,6 +743,8 @@ mod hardware {
     struct SessionLink {
         /// The broker accepted the device and its subscription.
         ready: Cell<bool>,
+        /// The TLS handshake went through (`mqtts://` only).
+        tls_established: Cell<bool>,
         /// Since when something sent has had no sign of life from the broker.
         waiting_since: Cell<Option<embassy_time::Instant>>,
     }
@@ -846,17 +924,13 @@ mod hardware {
 
         const TCP_RX: usize = 4096;
         const TCP_TX: usize = 4096;
-        /// Handshakes in a row without the memory for TLS after which the device restarts,
-        /// since a fragmented heap doesn't recover by itself.
-        const OUT_OF_MEMORY_RESTART: u8 = 3;
 
         let mut rx_buffer = [0u8; TCP_RX];
         let mut tx_buffer = [0u8; TCP_TX];
 
         core_interface::mqtt_broker_ready().await;
         let mut wifi = WifiUplink::new();
-        // TLS handshakes in a row that had no memory (`OUT_OF_MEMORY_RESTART`).
-        let mut out_of_memory: u8 = 0;
+        let mut tls_memory = super::TlsMemoryStreak::default();
         loop {
             let generation = core_interface::mqtt_broker_generation();
             let Some(broker) = core_interface::mqtt_broker() else {
@@ -978,6 +1052,7 @@ mod hardware {
                         );
                         return status;
                     }
+                    link.tls_established.set(true);
                     log::info!(
                         "MQTT: TLS established, {} B heap free, {} B in one block",
                         esp_alloc::HEAP.free(),
@@ -994,30 +1069,29 @@ mod hardware {
                 }
             };
             // Dropping the session is safe at any point: its connection goes with it.
-            let retry_now = match select4(
+            let ended = select4(
                 session,
                 watch_session(uplink, &link),
                 wifi_back,
                 broker_changed_since(generation),
             )
-            .await
-            {
+            .await;
+            // However the session ended: a handshake that went through ends the streak.
+            if link.tls_established.get() {
+                tls_memory.handshake_done();
+            }
+            let retry_now = match ended {
                 Either4::First(status) => {
                     core_interface::set_mqtt_broker_connection(status);
-                    if status == Status::OutOfMemory && !link.ready.get() {
-                        out_of_memory += 1;
-                        if out_of_memory >= OUT_OF_MEMORY_RESTART {
-                            // Seen on the C3: once the heap is fragmented, every later
-                            // handshake fails until a reset, whichever the broker.
-                            log::error!(
-                                "MQTT: no memory for TLS {} times in a row, restarting",
-                                out_of_memory
-                            );
-                            let _ = crate::ble::bond_ops::BOND_OPS
-                                .try_send(crate::ble::bond_ops::BondOp::Restart);
-                        }
-                    } else {
-                        out_of_memory = 0;
+                    if !link.tls_established.get()
+                        && tls_memory.failed(status == Status::OutOfMemory)
+                    {
+                        log::error!(
+                            "MQTT: no memory for TLS {} times in a row, restarting",
+                            tls_memory.failures()
+                        );
+                        let _ = crate::ble::bond_ops::BOND_OPS
+                            .try_send(crate::ble::bond_ops::BondOp::Restart);
                     }
                     false
                 }
