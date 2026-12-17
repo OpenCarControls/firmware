@@ -249,6 +249,7 @@ fn publish_state(basic: u8, at: u64) {
         VehicleStatePayload {
             basic: vec![0x08, basic],
             advanced: vec![0x10, 0x02],
+            car_data_at_ms: None,
         },
         at,
     ));

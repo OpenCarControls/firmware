@@ -66,12 +66,20 @@ The actual binary entry point. Generated fresh by `xtask` before every build fro
 | `ADVANCED_CMD_CHANNEL` | core → vehicle | `InboundCommand` | From BLE and the secure channel |
 | `CMD_RESP_CHANNEL` | vehicle → core | `(Transport, CommandResponse)` | Transport tag routes response back |
 | `SECURE_TX_CHANNEL` | core → transport | `(SessionHandle, DeviceToApp)` | Responses for a [secure channel](#secure-channel) session on the relay, sealed by `relay_try_next_frame`; never waited on. LAN sessions use a queue per connection inside core ([LAN direct](lan.md)) |
-| `VEHICLE_STATE_CHANNEL` | vehicle → core | `VehicleStatePayload` | BLE gets full; the secure channel (LAN, relay) gets basic only |
+| `VEHICLE_STATE_CHANNEL` | vehicle → core | `VehicleStatePayload` | BLE gets full; the secure channel (LAN, relay) gets basic only. Also carries when the car last sent a frame (see [State freshness](#state-freshness)) |
 | `CAN_RX_CHANNEL` | board → vehicle | `CanFrame` | Hardware-received CAN frame |
 | `CAN_TX_CHANNELS[bus_id]` | vehicle → board | `CanTxFrame` | Frame to transmit on that CAN bus, with its TX class (one queue per bus; see [CAN bus](can.md#tx-classes)) |
 | `CAN_LOG_CHANNEL` | board → logger session | `CanLogFrame` | Raw (pre-filter) frames for the SavvyCAN logger, only filled while a client is connected; see [CAN bus](can.md#savvycan-logging) |
 
 **`InboundCommand`** carries `{ message_id: u64, transport: Transport, source_device_id: Vec<u8>, bytes: Vec<u8>, authorization: Option<CommandAuthorization> }`; the authorization is set for a command from a phone validated in the car, and is what the vehicle needs to send the command's frames (see [BLE](ble.md#phone-trust)). The vehicle echoes the `Transport` tag back in `CMD_RESP_CHANNEL` so `route_responses_task` can route the response to the correct radio without the vehicle knowing anything about transports.
+
+### State freshness
+Every state update says how old its state is (contracts [`docs/state-freshness.md`](https://github.com/OpenCarControls/contracts/blob/main/docs/state-freshness.md)), as two ages counted back from the message's `timestamp_ms` on the uptime clock, so they don't need the [wall clock](mqtt-relay.md#wall-clock):
+
+*   **`car_data_age_ms`:** the vehicle sets `VehicleStatePayload.car_data_at_ms` to the uptime of the last frame from the car (E-GMP: `CAR_ACTIVITY`, touched by every frame that passes its filters, the same clock the command gate's freshness check reads; always now in simulation). `None` leaves it unset.
+*   **`basic_state_unchanged_ms`:** `publish_single_state` remembers when the encoded basic state last differed from the one published before (`routing.rs`, `state_ages_at`).
+
+BLE, LAN and the relay send them as of the state's own `timestamp_ms`; the sealed retained state counts them to the moment it is sealed, with its `wall_clock_ms`, so a refresh of an unchanged state still dates the change and the car's last data correctly.
 
 ### Transport links and responses
 A response goes back on the transport its command came in on. If that transport is gone, the response is dropped: the app re-reads the state, which stays the source of truth (contracts#7).

@@ -1,6 +1,7 @@
 use core_interface::{
     BLE_STATE_TX, BLE_TX_CHANNEL, Transport, VehicleStatePayload, init, latest_ble_state, proto,
     publish_single_state, reset_latest_ble_state_for_tests, route_single_response, set_link_up,
+    state_ages_at,
 };
 
 const PLATFORM_ID: u32 = 0xCAFE_BABE;
@@ -130,6 +131,7 @@ fn state_updates_never_push_out_responses() {
         let payload = VehicleStatePayload {
             basic: vec![basic],
             advanced: vec![],
+            car_data_at_ms: None,
         };
         embassy_futures::block_on(publish_single_state(payload, TS));
     }
@@ -156,6 +158,7 @@ fn ble_receives_full_state_basic_and_advanced() {
     let payload = VehicleStatePayload {
         basic: vec![0x01, 0x02],
         advanced: vec![0x03, 0x04],
+        car_data_at_ms: None,
     };
     embassy_futures::block_on(publish_single_state(payload, TS));
 
@@ -181,6 +184,7 @@ fn state_publish_carries_correct_timestamp() {
     let payload = VehicleStatePayload {
         basic: vec![],
         advanced: vec![],
+        car_data_at_ms: None,
     };
     embassy_futures::block_on(publish_single_state(payload, 9999));
     let ble_msg = BLE_STATE_TX.try_take().unwrap();
@@ -205,6 +209,7 @@ fn latest_ble_state_keeps_the_newest_full_state() {
         let payload = VehicleStatePayload {
             basic: vec![basic],
             advanced: vec![0xBB],
+            car_data_at_ms: None,
         };
         embassy_futures::block_on(publish_single_state(payload, ts));
     }
@@ -233,6 +238,7 @@ fn command_responses_do_not_replace_latest_ble_state() {
     let payload = VehicleStatePayload {
         basic: vec![0x01],
         advanced: vec![],
+        car_data_at_ms: None,
     };
     embassy_futures::block_on(publish_single_state(payload, TS));
     embassy_futures::block_on(route_single_response(Transport::Ble, make_response(4), TS));
@@ -241,4 +247,70 @@ fn command_responses_do_not_replace_latest_ble_state() {
         latest_ble_state().and_then(|m| m.payload),
         Some(proto::device_to_app::Payload::StateUpdate(_))
     ));
+}
+
+// ── State ages ────────────────────────────────────────────────────────────────
+
+fn publish_and_take(basic: u8, car_data_at_ms: Option<u64>, at: u64) -> proto::VehicleState {
+    let payload = VehicleStatePayload {
+        basic: vec![basic],
+        advanced: vec![at as u8],
+        car_data_at_ms,
+    };
+    embassy_futures::block_on(publish_single_state(payload, at));
+    match BLE_STATE_TX.try_take().expect("no state").payload {
+        Some(proto::device_to_app::Payload::StateUpdate(update)) => update.vehicle_state.unwrap(),
+        other => panic!("unexpected payload: {:?}", other),
+    }
+}
+
+#[test]
+fn a_state_says_how_long_its_basic_state_is_unchanged() {
+    drain_tx_channels();
+    reset_latest_ble_state_for_tests();
+    init(PLATFORM_ID);
+    // The first state after boot is a change.
+    assert_eq!(
+        publish_and_take(1, None, 1_000).basic_state_unchanged_ms,
+        Some(0)
+    );
+    // The same basic state again (the advanced one differs): unchanged since the first.
+    assert_eq!(
+        publish_and_take(1, None, 6_000).basic_state_unchanged_ms,
+        Some(5_000)
+    );
+    assert_eq!(
+        publish_and_take(1, None, 11_000).basic_state_unchanged_ms,
+        Some(10_000)
+    );
+    // Another basic state restarts it.
+    assert_eq!(
+        publish_and_take(2, None, 12_000).basic_state_unchanged_ms,
+        Some(0)
+    );
+    assert_eq!(state_ages_at(15_000).basic_state_unchanged_ms, Some(3_000));
+}
+
+#[test]
+fn a_state_says_how_long_ago_the_car_last_sent_data() {
+    drain_tx_channels();
+    reset_latest_ble_state_for_tests();
+    init(PLATFORM_ID);
+    // Nothing from the car yet.
+    assert_eq!(publish_and_take(1, None, 1_000).car_data_age_ms, None);
+    assert_eq!(
+        publish_and_take(1, Some(1_900), 2_000).car_data_age_ms,
+        Some(100)
+    );
+    // The car went quiet: the age grows with each heartbeat.
+    assert_eq!(
+        publish_and_take(1, Some(1_900), 7_000).car_data_age_ms,
+        Some(5_100)
+    );
+    // A frame after the state was encoded counts as age 0.
+    assert_eq!(
+        publish_and_take(1, Some(8_000), 7_500).car_data_age_ms,
+        Some(0)
+    );
+    assert_eq!(state_ages_at(10_000).car_data_age_ms, Some(2_000));
 }

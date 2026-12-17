@@ -54,6 +54,12 @@ impl ActivityClock {
         self.last.lock(|last| last.set(Some(at)));
     }
 
+    /// When the last activity was, or `None` if there has been none since boot (or the last
+    /// [`reset`](Self::reset)).
+    pub fn last(&self) -> Option<Instant> {
+        self.last.lock(|last| last.get())
+    }
+
     /// Time since the last activity, or `None` if there has been none since boot (or the last
     /// [`reset`](Self::reset)).
     pub fn age(&self) -> Option<Duration> {

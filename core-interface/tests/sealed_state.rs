@@ -158,6 +158,7 @@ fn publish_state(basic: u8, at: u64) {
         VehicleStatePayload {
             basic: vec![0x08, basic],
             advanced: vec![0x10, 0x02],
+            car_data_at_ms: None,
         },
         at,
     ));
@@ -403,6 +404,41 @@ fn a_changed_state_waits_for_the_minimum_interval_and_an_unchanged_one_is_refres
     let sent = at + SEALED_STATE_MIN_INTERVAL_MS;
     assert!(retained(relay, sent + SEALED_STATE_REFRESH_MS - 1).is_empty());
     assert_eq!(retained(relay, sent + SEALED_STATE_REFRESH_MS).len(), 1);
+}
+
+#[test]
+fn a_refreshed_state_says_since_when_it_is_unchanged_and_when_the_car_last_sent_data() {
+    boot();
+    assert!(set_wall_clock(UNIX_MS, 0));
+    let at = now();
+    let car_quiet_at = at + 500;
+    embassy_futures::block_on(publish_single_state(
+        VehicleStatePayload {
+            basic: vec![0x08, 7],
+            advanced: vec![],
+            car_data_at_ms: Some(car_quiet_at),
+        },
+        at + 1_000,
+    ));
+    let relay = relay_connect().unwrap();
+    let first = retained(relay, at + 1_000);
+    let vehicle = basic_of(&open(&first[0].frame).1);
+    assert_eq!(vehicle.basic_state_unchanged_ms, Some(0));
+    assert_eq!(vehicle.car_data_age_ms, Some(500));
+
+    // The refresh vouches for the same state later: the ages grow, so the app still dates
+    // the change and the car's last data to before.
+    let refreshed_at = at + 1_000 + SEALED_STATE_REFRESH_MS;
+    let frames = retained(relay, refreshed_at);
+    assert_eq!(frames.len(), 1);
+    let (_, msg) = open(&frames[0].frame);
+    let vehicle = basic_of(&msg);
+    assert_eq!(msg.wall_clock_ms, Some(UNIX_MS + refreshed_at));
+    assert_eq!(
+        vehicle.basic_state_unchanged_ms,
+        Some(SEALED_STATE_REFRESH_MS)
+    );
+    assert_eq!(vehicle.car_data_age_ms, Some(refreshed_at - car_quiet_at));
 }
 
 #[test]

@@ -243,14 +243,16 @@ pub fn open_state_frame(
     Some((epoch, plaintext))
 }
 
-/// The sealed state of `basic_state` at uptime `now_ms`: the frame, sealed with the current
-/// state key and a random nonce, and its epoch. `None` while the device lacks what it
+/// The sealed state of `basic_state` (the latest one) at uptime `now_ms`, with its ages
+/// counted to `now_ms`: the frame, sealed with the current state key and a random nonce,
+/// and its epoch. `None` while the device lacks what it
 /// takes: an identity, a state key, a random source, or the wall clock.
 pub(crate) fn seal_state(basic_state: &[u8], now_ms: u64) -> Option<(Vec<u8>, u32)> {
     let device_key_id = crate::identity::device_identity()?.key_id;
     let wall_clock_ms = crate::wall_clock::wall_clock_ms_at(now_ms)?;
     let fill = crate::validation::random_source()?;
     let (key, epoch) = ensure_state_key()?;
+    let ages = crate::routing::state_ages_at(now_ms);
     let msg = proto::DeviceToApp {
         timestamp_ms: now_ms,
         platform_id: crate::platform_id(),
@@ -260,6 +262,8 @@ pub(crate) fn seal_state(basic_state: &[u8], now_ms: u64) -> Option<(Vec<u8>, u3
                 vehicle_state: Some(proto::VehicleState {
                     basic_state_bytes: basic_state.to_vec(),
                     advanced_state_bytes: Vec::new(),
+                    basic_state_unchanged_ms: ages.basic_state_unchanged_ms,
+                    car_data_age_ms: ages.car_data_age_ms,
                 }),
             },
         )),

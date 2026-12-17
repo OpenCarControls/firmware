@@ -8,10 +8,10 @@ use embedded_can::{Id, StandardId};
 use prost::Message;
 
 use core_interface::{
-    ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, CAN_RX_CHANNEL, CanFilter, CanFrame, CanTxFrame,
-    CommandAuthorization, CommandError, CommandKind, CommandRequirements, RepeatGuard, Requirement,
-    Snapshot, VEHICLE_STATE_CHANNEL, ValidationKind, ValidationMethod, VehicleStatePayload,
-    respond_to_command,
+    ADVANCED_CMD_CHANNEL, ActivityClock, BASIC_CMD_CHANNEL, CAN_RX_CHANNEL, CanFilter, CanFrame,
+    CanTxFrame, CommandAuthorization, CommandError, CommandKind, CommandRequirements, RepeatGuard,
+    Requirement, Snapshot, VEHICLE_STATE_CHANNEL, ValidationKind, ValidationMethod,
+    VehicleStatePayload, respond_to_command,
 };
 
 pub mod proto {
@@ -99,6 +99,9 @@ pub fn identify_simulated_car() {
     core_interface::set_can_read_only(false);
 }
 
+/// When the last frame of the virtual car arrived (touched by [`handle_can_frame`]).
+static CAR_DATA: ActivityClock = ActivityClock::new();
+
 pub fn encode_state(state: &VirtualCarState) -> VehicleStatePayload {
     let basic = proto::BasicState {
         odometer: state.odometer,
@@ -113,6 +116,7 @@ pub fn encode_state(state: &VirtualCarState) -> VehicleStatePayload {
     VehicleStatePayload {
         basic: basic.encode_to_vec(),
         advanced: advanced.encode_to_vec(),
+        car_data_at_ms: CAR_DATA.last().map(|at| at.as_millis()),
     }
 }
 
@@ -246,6 +250,9 @@ pub async fn handle_can_frame(frame: CanFrame) {
         Id::Standard(sid) => sid.as_raw() as u32,
         Id::Extended(eid) => eid.as_raw(),
     };
+    if matches!(id_raw, 0x100 | 0x200 | 0x300) {
+        CAR_DATA.touch();
+    }
     let changed = match id_raw {
         0x100 if frame.dlc >= 2 => {
             let speed = i16::from_be_bytes([frame.data[0], frame.data[1]]) as i32;
@@ -596,7 +603,11 @@ mod tests {
             custom_state1: Some(true),
         };
 
-        let msg = core_interface::ble_state_update(u64::MAX, u32::MAX, encode_state(&state));
+        let ages = core_interface::StateAges {
+            basic_state_unchanged_ms: Some(u64::MAX),
+            car_data_age_ms: Some(u64::MAX),
+        };
+        let msg = core_interface::ble_state_update(u64::MAX, u32::MAX, encode_state(&state), ages);
         let limit = core_interface::ble::BLE_MAX_MESSAGE_BYTES;
         assert!(
             msg.encoded_len() <= limit,
