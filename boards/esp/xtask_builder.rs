@@ -126,6 +126,99 @@ fn check_riscv_rust() {
     }
 }
 
+/// The main stack (CPU0's) every ESP image gets. Every Embassy task is polled on it, so
+/// it only has to hold the deepest call chain: a TLS handshake, ~14 KB on the ESP32-C3
+/// (firmware#144). The heap gets the rest of the SRAM the statics leave
+/// (`Builder::compile`).
+const MAIN_STACK: u32 = 32 * 1024;
+
+/// The smallest main heap an image may have: the radio and BLE stacks alone take about
+/// 20 KB of it at boot, and a TLS session about 58 KB at its handshake's peak.
+const MIN_MAIN_HEAP: u32 = 64 * 1024;
+
+/// What `heap_allocator!` gets in the generated `main.rs`, the main heap (not the one in
+/// the bootloader's RAM, which has the `reclaimed` attribute).
+const MAIN_HEAP_CALL: &str = "esp_alloc::heap_allocator!(size: ";
+
+/// The main heap size in a generated `main.rs`, in bytes: a number or `N * 1024`.
+fn main_heap_size(main_rs: &str) -> Option<u32> {
+    let at = main_rs.find(MAIN_HEAP_CALL)? + MAIN_HEAP_CALL.len();
+    let expr = &main_rs[at..at + main_rs[at..].find(')')?];
+    expr.split('*').map(|n| n.trim().parse::<u32>().ok()).product()
+}
+
+/// `main_rs` with the main heap set to `size` bytes.
+fn with_main_heap_size(main_rs: &str, size: u32) -> Option<String> {
+    let at = main_rs.find(MAIN_HEAP_CALL)? + MAIN_HEAP_CALL.len();
+    let end = at + main_rs[at..].find(')')?;
+    Some(format!("{}{size}{}", &main_rs[..at], &main_rs[end..]))
+}
+
+/// The main heap size that leaves the main stack `MAIN_STACK` (to 1 KB above it), given
+/// the heap an image was linked with and the stack it got: both come from the same SRAM.
+/// `None` if the stack is already that; an error if the statics leave too little.
+fn fitted_main_heap(heap: u32, stack: u32) -> Result<Option<u32>, String> {
+    if (MAIN_STACK..MAIN_STACK + 1024).contains(&stack) {
+        return Ok(None);
+    }
+    // 64 B of room for the alignment of what the linker places after the heap.
+    let fitted = (heap + stack).saturating_sub(MAIN_STACK + 64) / 256 * 256;
+    if fitted < MIN_MAIN_HEAP {
+        return Err(format!(
+            "the statics leave {} B for the heap and the stack: under the {MIN_MAIN_HEAP} B \
+             heap minimum with a {MAIN_STACK} B stack",
+            heap + stack
+        ));
+    }
+    Ok(Some(fitted))
+}
+
+/// The values of the named symbols in an ELF32 little-endian image (both ESP
+/// architectures), in the same order; `None` for a symbol it doesn't have. `None` if
+/// the file isn't such an image or has no symbol table.
+fn elf32_symbols(elf: &[u8], names: &[&str]) -> Option<Vec<Option<u32>>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(elf.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(elf.get(at..at + 4)?.try_into().ok()?));
+    // Magic, 32-bit, little-endian.
+    if elf.get(..6)? != b"\x7fELF\x01\x01" {
+        return None;
+    }
+    let sections = u32_at(0x20)? as usize;
+    let section_size = u16_at(0x2e)? as usize;
+    let section_count = u16_at(0x30)? as usize;
+    let section = |i: usize| sections + i * section_size;
+    let symtab = (0..section_count).find(|&i| u32_at(section(i) + 4) == Some(2))?;
+    let (offset, size) = (
+        u32_at(section(symtab) + 16)? as usize,
+        u32_at(section(symtab) + 20)? as usize,
+    );
+    let strtab = u32_at(section(symtab) + 24)? as usize;
+    let strings = u32_at(section(strtab) + 16)? as usize;
+
+    let mut values = vec![None; names.len()];
+    for symbol in (offset..offset + size).step_by(16) {
+        let name_at = strings + u32_at(symbol)? as usize;
+        let name = elf.get(name_at..)?.split(|&b| b == 0).next()?;
+        if let Some(i) = names.iter().position(|n| n.as_bytes() == name) {
+            values[i] = Some(u32_at(symbol + 4)?);
+        }
+    }
+    Some(values)
+}
+
+/// The main stack's size from the linker's symbols, or why it can't be told.
+fn main_stack_size(elf: &[u8]) -> Result<u32, &'static str> {
+    let values = elf32_symbols(elf, &["_stack_start_cpu0", "_stack_end_cpu0"])
+        .ok_or("not an ELF32 image with symbols")?;
+    match values[..] {
+        [Some(start), Some(end)] if start >= end => Ok(start - end),
+        _ => Err("no stack symbols"),
+    }
+}
+
+/// The generated firmware entry point.
+const MAIN_RS: &str = ".app_build/src/main.rs";
+
 /// A cellular modem on a UART (`[hardware.esp.modem]`): how it is wired. The SIM
 /// settings are in `[network.lte]`. See docs/lte.md.
 #[derive(Deserialize)]
@@ -336,6 +429,43 @@ impl Builder {
             .clone()
             .try_into()
             .expect("Invalid [hardware.esp] config format")
+    }
+
+    /// Where `compile` keeps the main heap size it fitted last, for a profile: the key of
+    /// the `main.rs` it was for, and the size.
+    fn fitted_heap_cache(release: bool) -> String {
+        format!(".app_build/main-heap-{}", if release { "release" } else { "debug" })
+    }
+
+    /// A key for the generated `main.rs` apart from its main heap size: the same key means
+    /// the same configuration.
+    fn main_rs_key() -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let main_rs = with_main_heap_size(&fs::read_to_string(MAIN_RS).ok()?, 0)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        main_rs.hash(&mut hasher);
+        Some(format!("{:016x}", hasher.finish()))
+    }
+
+    /// Remembers `size` as the fitted main heap for the generated `main.rs`.
+    fn keep_fitted_heap(cache: &str, size: u32) {
+        if let Some(key) = Self::main_rs_key() {
+            let _ = fs::write(cache, format!("{key} {size}"));
+        }
+    }
+
+    /// Writes the generated `main.rs` with the main heap set to `size` bytes.
+    fn set_main_heap_size(size: u32) {
+        let main_rs = fs::read_to_string(MAIN_RS).expect("Failed to read .app_build/src/main.rs");
+        let main_rs = with_main_heap_size(&main_rs, size).expect("No main heap in main.rs");
+        fs::write(MAIN_RS, main_rs).expect("Failed to write .app_build/src/main.rs");
+    }
+
+    /// The firmware image `cargo build` writes in `.app_build`.
+    fn elf_path(config: &Config, release: bool) -> String {
+        let target_arch = mcu_to_target_arch(&Self::get_esp_config(config).mcu);
+        let profile_dir = if release { "release" } else { "debug" };
+        format!(".app_build/target/{target_arch}/{profile_dir}/app-build")
     }
 
     fn execute_cargo_command(&self, config: &Config, cargo_cmd: &str, release: bool) {
@@ -836,6 +966,8 @@ impl TargetBuilder for Builder {
         // ESP32-S3 part of the heap is in the bootloader's RAM (below), which leaves enough
         // for the main stack: with TLS and LAN direct 12 KB was left, and it overflowed.
         let both_on_s3 = esp_hw.mcu == "esp32s3" && uplink == Uplink::Both;
+        // A first guess, small enough to link: `compile` then sizes the heap so the main
+        // stack is `MAIN_STACK`.
         let heap_size = match (is_dual_core, uplink == Uplink::Both) {
             _ if both_on_s3 => "88 * 1024",
             (true, false) => "160 * 1024",
@@ -981,17 +1113,70 @@ impl TargetBuilder for Builder {
     fn compile(&self, config: &Config, release: bool) {
         let profile = if release { "release" } else { "debug (unoptimized)" };
         println!("Compiling the bare-metal firmware ({profile})...");
+        // Taken out until this build fits again: a size that doesn't link isn't kept.
+        let fitted = Self::fitted_heap_cache(release);
+        let cached = fs::read_to_string(&fitted).ok().and_then(|cached| {
+            let (key, size) = cached.split_once(' ')?;
+            (key == Self::main_rs_key()?).then(|| size.trim().parse().ok())?
+        });
+        let _ = fs::remove_file(&fitted);
+        if let Some(size) = cached {
+            Self::set_main_heap_size(size);
+        }
         self.execute_cargo_command(config, "build", release);
+
+        // The heap is a static, and the stack gets the SRAM the statics leave: the heap
+        // takes all of it but `MAIN_STACK`, so a new static takes from the heap, not the
+        // stack. Linking twice gets that size, and the cache spares the 2nd link next time.
+        let elf_path = Self::elf_path(config, release);
+        let stack = match fs::read(&elf_path).map(|elf| main_stack_size(&elf)) {
+            Ok(Ok(stack)) => stack,
+            _ => {
+                eprintln!("\u{274c} Can't read the main stack's size from {elf_path}.");
+                exit(1);
+            }
+        };
+        let main_rs = fs::read_to_string(MAIN_RS).unwrap_or_default();
+        let Some(heap) = main_heap_size(&main_rs) else {
+            eprintln!("\u{274c} No main heap size in {MAIN_RS}.");
+            exit(1);
+        };
+        match fitted_main_heap(heap, stack) {
+            Err(why) => {
+                eprintln!("\u{274c} No room for the heap: {why}.");
+                exit(1);
+            }
+            Ok(None) => {
+                println!("Main heap: {heap} B, main stack: {stack} B.");
+                Self::keep_fitted_heap(&fitted, heap);
+            }
+            Ok(Some(size)) => {
+                println!(
+                    "Main heap: {heap} B left a {stack} B main stack; linking again with {size} B."
+                );
+                Self::set_main_heap_size(size);
+                self.execute_cargo_command(config, "build", release);
+                match fs::read(&elf_path).map(|elf| main_stack_size(&elf)) {
+                    Ok(Ok(stack)) if stack >= MAIN_STACK => {
+                        println!("Main heap: {size} B, main stack: {stack} B.");
+                        Self::keep_fitted_heap(&fitted, size);
+                    }
+                    stack => {
+                        eprintln!(
+                            "\u{274c} The main stack isn't {MAIN_STACK} B after resizing the heap \
+                             ({stack:?})."
+                        );
+                        exit(1);
+                    }
+                }
+            }
+        }
     }
 
     fn flash(&self, config: &Config, port: Option<&str>, monitor: bool, release: bool) {
         let esp_hw = Self::get_esp_config(config);
         let mcu = &esp_hw.mcu;
-
-        let target_arch = mcu_to_target_arch(mcu);
-
-        let profile_dir = if release { "release" } else { "debug" };
-        let elf_path = format!(".app_build/target/{}/{}/app-build", target_arch, profile_dir);
+        let elf_path = Self::elf_path(config, release);
 
         println!(
             "Flashing {} ({}) via {}...",
@@ -1025,6 +1210,8 @@ impl TargetBuilder for Builder {
 
     fn run(&self, config: &Config, release: bool) {
         println!("Running the firmware build pipeline...");
+        // Builds with the fitted heap first: `cargo run` then has nothing to rebuild.
+        self.compile(config, release);
         self.execute_cargo_command(config, "run", release);
     }
 
@@ -1311,5 +1498,103 @@ mod rust_version_tests {
         assert_eq!(rustc_minor("rustc 1.99.0 (abc 2026-10-01)"), Some(99));
         assert_eq!(rustc_minor("rustc 1.92.0-nightly (esp)"), Some(92));
         assert_eq!(rustc_minor("not rustc"), None);
+    }
+}
+
+#[cfg(test)]
+mod main_stack_tests {
+    use super::*;
+
+    /// A minimal ELF32 little-endian image: a null section, a symbol table and its
+    /// string table, with the given symbols.
+    fn image(symbols: &[(&str, u32)]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut table = vec![0u8; 16]; // the null symbol
+        for (name, value) in symbols {
+            table.extend((strings.len() as u32).to_le_bytes());
+            table.extend(value.to_le_bytes());
+            table.extend([0u8; 8]);
+            strings.extend(name.as_bytes());
+            strings.push(0);
+        }
+        let table_at = 52;
+        let strings_at = table_at + table.len();
+        let sections_at = strings_at + strings.len();
+        let mut elf = vec![0u8; 52];
+        elf[..6].copy_from_slice(b"\x7fELF\x01\x01");
+        elf[0x20..0x24].copy_from_slice(&(sections_at as u32).to_le_bytes());
+        elf[0x2e..0x30].copy_from_slice(&40u16.to_le_bytes());
+        elf[0x30..0x32].copy_from_slice(&3u16.to_le_bytes());
+        elf.extend(&table);
+        elf.extend(&strings);
+        let section = |kind: u32, at: usize, size: usize, link: u32| {
+            let mut s = vec![0u8; 40];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[16..20].copy_from_slice(&(at as u32).to_le_bytes());
+            s[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+            s[24..28].copy_from_slice(&link.to_le_bytes());
+            s
+        };
+        elf.extend(vec![0u8; 40]);
+        elf.extend(section(2, table_at, table.len(), 2));
+        elf.extend(section(3, strings_at, strings.len(), 0));
+        elf
+    }
+
+    #[test]
+    fn reads_the_stack_size_from_the_linker_symbols() {
+        let elf = image(&[
+            ("_stack_end", 0x3fcc_0000),
+            ("_stack_end_cpu0", 0x3fcc_66d8),
+            ("_stack_start_cpu0", 0x3fcc_e400),
+        ]);
+        assert_eq!(main_stack_size(&elf), Ok(0x7d28));
+    }
+
+    #[test]
+    fn a_missing_symbol_or_another_format_is_not_a_size() {
+        let elf = image(&[("_stack_start_cpu0", 0x3fcc_e400)]);
+        assert_eq!(main_stack_size(&elf), Err("no stack symbols"));
+        assert!(main_stack_size(b"\x7fELF\x02\x01 a 64-bit image").is_err());
+        assert!(main_stack_size(&[]).is_err());
+        // Truncated: the section headers are past the end.
+        let elf = image(&[("_stack_end_cpu0", 1), ("_stack_start_cpu0", 2)]);
+        assert!(main_stack_size(&elf[..60]).is_err());
+    }
+
+    #[test]
+    fn the_main_heap_size_is_read_and_set_in_main_rs() {
+        let main_rs = "    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);\n\
+                       \x20   esp_alloc::heap_allocator!(size: 83 * 1024);\n";
+        assert_eq!(main_heap_size(main_rs), Some(83 * 1024));
+        let resized = with_main_heap_size(main_rs, 119_808).unwrap();
+        assert!(resized.contains("(size: 119808);"));
+        assert!(resized.contains("reclaimed)] size: 64 * 1024);"));
+        assert_eq!(main_heap_size(&resized), Some(119_808));
+        assert_eq!(main_heap_size("no heap here"), None);
+        assert_eq!(main_heap_size("esp_alloc::heap_allocator!(size: HEAP);"), None);
+    }
+
+    #[test]
+    fn the_heap_takes_all_but_the_main_stack() {
+        // A WiCAN build: 83 KB of heap left a 66 KB stack.
+        let fitted = fitted_main_heap(83 * 1024, 66_872).unwrap().unwrap();
+        assert_eq!(fitted % 256, 0);
+        let stack = 83 * 1024 + 66_872 - fitted;
+        assert!((MAIN_STACK..MAIN_STACK + 1024).contains(&stack), "{stack}");
+        // LAN direct's statics left it 1.4 KB with a bigger heap: the heap shrinks.
+        let fitted = fitted_main_heap(117 * 1024, 1_376).unwrap().unwrap();
+        assert!(fitted < 117 * 1024);
+        assert!((MAIN_STACK..MAIN_STACK + 1024).contains(&(117 * 1024 + 1_376 - fitted)));
+        // Already there.
+        assert_eq!(fitted_main_heap(117 * 1024, MAIN_STACK + 100), Ok(None));
+        // Too little for both.
+        assert!(fitted_main_heap(40 * 1024, 40 * 1024).is_err());
+    }
+
+    #[test]
+    fn symbols_come_back_in_the_order_asked() {
+        let elf = image(&[("b", 2), ("a", 1)]);
+        assert_eq!(elf32_symbols(&elf, &["a", "c", "b"]), Some(vec![Some(1), None, Some(2)]));
     }
 }

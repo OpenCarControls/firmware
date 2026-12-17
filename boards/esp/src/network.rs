@@ -300,8 +300,8 @@ mod hardware {
         #[unsafe(no_mangle)]
         fn _esp_alloc_dealloc(_heap: &esp_alloc::EspHeap, _ptr: usize, _size: usize) {}
 
-        /// The largest block the heap can hand out now, to 256 B (up to 32 KB). Found by
-        /// trying, since the allocator doesn't track it: only for the log.
+        /// The largest block the heap can hand out now, to 256 B. Found by trying, since
+        /// the allocator doesn't track it: only for the log.
         ///
         /// It calls the heap directly and passes each block through `black_box`: LLVM may
         /// drop an unused `alloc`/`dealloc` pair and treat it as a success. Its own failed
@@ -310,7 +310,7 @@ mod hardware {
             use core::alloc::{GlobalAlloc, Layout};
             const STEP: usize = 256;
             let failed_before = ALLOCATION_FAILED.load(Ordering::Relaxed);
-            let (mut low, mut high) = (0usize, 32 * 1024 / STEP);
+            let (mut low, mut high) = (0usize, esp_alloc::HEAP.free() / STEP);
             while low < high {
                 let mid = (low + high).div_ceil(2);
                 let Ok(layout) = Layout::from_size_align(mid * STEP, 4) else {
@@ -1053,10 +1053,13 @@ mod hardware {
                         return status;
                     }
                     link.tls_established.set(true);
+                    let (stack_peak, stack_size) = crate::main_stack::peak();
                     log::info!(
-                        "MQTT: TLS established, {} B heap free, {} B in one block",
+                        "MQTT: TLS established, {} B heap free, {} B in one block, main stack {} of {} B at most",
                         esp_alloc::HEAP.free(),
-                        tls::largest_free_block()
+                        tls::largest_free_block(),
+                        stack_peak,
+                        stack_size
                     );
                     run_mqtt_session(session, &broker.username, &broker.password, &link).await
                 }

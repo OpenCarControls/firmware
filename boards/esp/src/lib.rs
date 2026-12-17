@@ -13,6 +13,8 @@ extern crate alloc;
 mod ble;
 mod can;
 mod lan;
+#[cfg(feature = "hardware")]
+mod main_stack;
 // Only the `hardware` code drives the modem; host builds compile its pure parts for tests.
 #[cfg_attr(not(feature = "hardware"), allow(dead_code, unused_imports))]
 mod modem;
@@ -63,6 +65,7 @@ mod hardware {
     /// Hardware-specific tasks (BLE transport, CAN loops, MQTT driver) are spawned
     /// separately by `main.rs` after hardware peripherals have been initialised.
     pub fn start(spawner: &embassy_executor::Spawner) {
+        crate::main_stack::paint();
         status_leds::set_flag(status_leds::FLAG_POWER, true);
         spawner.spawn(core_interface::process_ble_commands_task().unwrap());
         spawner.spawn(core_interface::route_responses_task().unwrap());
