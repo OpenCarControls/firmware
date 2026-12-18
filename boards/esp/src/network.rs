@@ -269,7 +269,8 @@ mod hardware {
 
         loop {
             crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, false);
-            let Some(network) = core_interface::wifi_network() else {
+            let (network, generation) = core_interface::take_wifi_network();
+            let Some(network) = network else {
                 core_interface::set_wifi_connection(WifiStatus::NotConfigured, None, None);
                 log::info!("WiFi: no network set");
                 if let WifiWake::Scan = wifi_wait(core::future::pending::<()>()).await {
@@ -289,7 +290,17 @@ mod hardware {
             log::info!("WiFi: connecting to '{}'", network.ssid);
             // A join isn't interrupted: it ends within seconds, and a scan can't run
             // during it anyway.
-            let failure = match controller.connect_async().await {
+            let joined = controller.connect_async().await;
+            if core_interface::wifi_network_generation() != generation {
+                // The network changed during the join: what it ended with is about the old
+                // one, so don't report it; join the new one at once.
+                log::info!("WiFi: network changed while joining");
+                if controller.is_connected() {
+                    let _ = controller.disconnect_async().await;
+                }
+                continue;
+            }
+            let failure = match joined {
                 Ok(_) => {
                     let dhcp =
                         embassy_time::with_timeout(WIFI_DHCP_TIMEOUT, stack.wait_config_up());

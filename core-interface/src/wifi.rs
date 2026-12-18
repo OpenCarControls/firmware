@@ -138,6 +138,15 @@ pub fn wifi_network_generation() -> u32 {
     GENERATION.load(Ordering::Relaxed)
 }
 
+/// The network to join and its [`wifi_network_generation`], for the board's WiFi task
+/// before each join. Clears a pending [`wifi_network_changed`]: what it announced is what
+/// this returns, so the join that follows isn't thrown away at once.
+pub fn take_wifi_network() -> (Option<WifiNetwork>, u32) {
+    CHANGED.reset();
+    let generation = wifi_network_generation();
+    (wifi_network(), generation)
+}
+
 /// Waits for the next change of [`wifi_network`]. One waiter: the board's WiFi task.
 pub async fn wifi_network_changed() {
     CHANGED.wait().await
@@ -499,7 +508,9 @@ pub fn restore_wifi_network(bytes: &[u8]) -> bool {
     };
     SETTINGS.lock(|s| *s.borrow_mut() = network);
     set_wifi_connection(connection, None, None);
-    changed();
+    // Not a change for the WiFi task, which only starts once this returns.
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    state_changed();
     READY.store(true, Ordering::Release);
     READY_SIGNAL.signal(());
     restored

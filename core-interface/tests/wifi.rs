@@ -3,6 +3,7 @@
 //! the old one, the password is never reported back, a scan is answered once the board's
 //! scan is done, and the BLE system state carries the WiFi and LTE status.
 
+use core::future::Future;
 use core_interface::{
     BLE_TX_CHANNEL, ScannedWifiNetwork, add_paired_phone, clear_paired_phones,
     clear_wifi_network_settings, confirm_car_fingerprint, confirm_car_identity,
@@ -299,4 +300,34 @@ fn the_ble_system_state_carries_wifi_and_lte() {
     let lte = system.lte.unwrap();
     assert_eq!(lte.connection, Some(proto::LteConnection::Connected as i32));
     assert_eq!(lte.rssi_dbm, Some(-85));
+}
+
+#[test]
+fn the_wifi_task_joins_each_network_once() {
+    use core::pin::pin;
+    use core::task::{Context, Waker};
+    let changed_pending = || {
+        let mut changed = pin!(core_interface::wifi_network_changed());
+        let mut cx = Context::from_waker(Waker::noop());
+        changed.as_mut().poll(&mut cx).is_pending()
+    };
+
+    boot();
+    system(OWNER, set_wifi("Home", Some("secret123")));
+    let stored = encode_wifi_network();
+    boot();
+    // Restoring at boot isn't a change: the task's first join is the only one.
+    assert!(restore_wifi_network(&stored));
+    let (network, generation) = core_interface::take_wifi_network();
+    assert_eq!(network.unwrap().ssid, "Home");
+    assert!(changed_pending());
+
+    // A change while joining moves the generation on, so the task drops that join's
+    // result; taking the new network clears the change it announced.
+    system(OWNER, set_wifi("Cabin", Some("password1")));
+    assert_ne!(wifi_network_generation(), generation);
+    assert!(!changed_pending());
+    let (network, _) = core_interface::take_wifi_network();
+    assert_eq!(network.unwrap().ssid, "Cabin");
+    assert!(changed_pending());
 }
