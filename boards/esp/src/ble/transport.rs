@@ -52,7 +52,7 @@ mod hardware {
     use embassy_embedded_hal::adapter::BlockingAsync;
     use embassy_futures::{
         join::join,
-        select::{Either, Either3, Either4, select, select3, select4},
+        select::{Either, Either3, Either4, Either5, select, select3, select4, select5},
     };
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
     use embassy_sync::signal::Signal;
@@ -176,8 +176,10 @@ mod hardware {
                     stored
                 );
                 let _ = bond_store.clear_bonds().await;
-                // The broker settings belong to the owner too (docs/mqtt-relay.md).
+                // The broker settings and the WiFi network belong to the owner too
+                // (docs/mqtt-relay.md, docs/wifi.md).
                 let _ = bond_store.clear_mqtt_broker().await;
+                let _ = bond_store.store_wifi_network(&[]).await;
             }
             Self {
                 clear_at: (boot.store != 0)
@@ -268,6 +270,11 @@ mod hardware {
         let broker = bond_store.load_mqtt_broker().await;
         if core_interface::restore_mqtt_broker(&broker) {
             log::info!("MQTT broker settings: restored from flash");
+        }
+        // Also lets the WiFi task start, with or without a network.
+        let wifi = bond_store.load_wifi_network().await;
+        if core_interface::restore_wifi_network(&wifi) {
+            log::info!("WiFi network: restored from flash");
         }
 
         let loaded_bonds = bond_store.load_bonds().await;
@@ -371,6 +378,9 @@ mod hardware {
                     }
                     if let Some(broker) = core_interface::try_take_mqtt_broker_to_store() {
                         let _ = bond_store.store_mqtt_broker(&broker).await;
+                    }
+                    if let Some(wifi) = core_interface::try_take_wifi_network_to_store() {
+                        let _ = bond_store.store_wifi_network(&wifi).await;
                     }
 
                     let pairing_open = core_interface::is_pairing_window_open();
@@ -676,6 +686,9 @@ mod hardware {
         if let Some(broker) = core_interface::try_take_mqtt_broker_to_store() {
             let _ = bond_store.store_mqtt_broker(&broker).await;
         }
+        if let Some(wifi) = core_interface::try_take_wifi_network_to_store() {
+            let _ = bond_store.store_wifi_network(&wifi).await;
+        }
         log::warn!("SYSTEM: restarting");
         // Lets the BLE runner send a pending disconnect and the log drain.
         embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
@@ -820,11 +833,12 @@ mod hardware {
                 conn.next(),
                 BOND_OPS.receive(),
                 select(encryption_poll, wait_until(short_boot.clear_at)),
-                select4(
+                select5(
                     core_interface::can_read_write_approval_to_store(),
                     core_interface::phone_validations_to_store(),
                     core_interface::client_keys_to_store(),
                     core_interface::mqtt_broker_to_store(),
+                    core_interface::wifi_network_to_store(),
                 ),
             )
             .await
@@ -836,22 +850,26 @@ mod hardware {
                     short_boot.clear(bond_store).await;
                     continue;
                 }
-                // Approvals, validations, client keys and broker settings arrive over
-                // this connection, so persist them while it lasts.
-                Either4::Fourth(Either4::First(approval)) => {
+                // Approvals, validations, client keys, broker settings and the WiFi
+                // network arrive over this connection, so persist them while it lasts.
+                Either4::Fourth(Either5::First(approval)) => {
                     let _ = bond_store.store_can_rw_approval(approval).await;
                     continue;
                 }
-                Either4::Fourth(Either4::Second(validations)) => {
+                Either4::Fourth(Either5::Second(validations)) => {
                     let _ = bond_store.store_phone_validations(&validations).await;
                     continue;
                 }
-                Either4::Fourth(Either4::Third(keys)) => {
+                Either4::Fourth(Either5::Third(keys)) => {
                     let _ = bond_store.store_client_keys(&keys).await;
                     continue;
                 }
-                Either4::Fourth(Either4::Fourth(broker)) => {
+                Either4::Fourth(Either5::Fourth(broker)) => {
                     let _ = bond_store.store_mqtt_broker(&broker).await;
+                    continue;
+                }
+                Either4::Fourth(Either5::Fifth(wifi)) => {
+                    let _ = bond_store.store_wifi_network(&wifi).await;
                     continue;
                 }
                 Either4::Second(op) => {

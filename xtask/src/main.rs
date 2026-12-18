@@ -117,48 +117,12 @@ pub struct NetworkConfig {
     pub wifi: WifiConfig,
     #[serde(default)]
     pub can_logger: CanLoggerConfig,
+    /// No longer used: LAN direct always runs on WiFi (docs/lan.md). Only read to warn
+    /// about it.
     #[serde(default)]
-    pub lan: LanConfig,
+    pub lan: Option<toml::Value>,
     #[serde(default)]
     pub lte: LteConfig,
-}
-
-/// LAN direct: the app connects to the device over TCP on the local network, through the
-/// secure channel (docs/lan.md). Off by default.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LanConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// The TCP port; the contract's (`[lan] tcp_port`) when unset.
-    pub port: Option<u16>,
-    /// Announce the device over mDNS. The UDP probe and a manual address work without it.
-    #[serde(default = "lan_mdns_default")]
-    pub mdns: bool,
-}
-
-impl Default for LanConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            port: None,
-            mdns: lan_mdns_default(),
-        }
-    }
-}
-
-fn lan_mdns_default() -> bool {
-    true
-}
-
-impl LanConfig {
-    /// The port as a Rust expression for a generated `main.rs`.
-    pub fn port_expr(&self) -> String {
-        match self.port {
-            Some(port) => port.to_string(),
-            None => "core_interface::LAN_TCP_PORT".into(),
-        }
-    }
 }
 
 /// LTE uplink settings: the SIM's, not the board's (the modem's wiring is in the
@@ -203,12 +167,25 @@ fn can_logger_port_default() -> u16 {
     23
 }
 
-#[derive(Deserialize, Default)]
+/// `[network.wifi]`. The network itself is never compiled in: a validated phone sets it
+/// over BLE (docs/wifi.md).
+#[derive(Deserialize)]
 pub struct WifiConfig {
+    /// ESP: build WiFi in. Off only for an LTE-only build short of RAM.
     #[serde(default = "wifi_enabled_default")]
     pub enabled: bool,
-    pub ssid: Option<String>,
-    pub password: Option<String>,
+    /// Keys that are no longer used (`ssid`, `password`), only read to warn about them.
+    #[serde(flatten)]
+    pub removed: std::collections::BTreeMap<String, toml::Value>,
+}
+
+impl Default for WifiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: wifi_enabled_default(),
+            removed: Default::default(),
+        }
+    }
 }
 
 fn wifi_enabled_default() -> bool {
@@ -447,6 +424,24 @@ pub fn warn_removed_mqtt_keys(config: &Config) {
 }
 
 /// The keys of `[network.mqtt]` that are no longer used, sorted.
+/// Warns about the `[network.wifi]` keys and the `[network.lan]` table xtask no longer
+/// uses: the WiFi network is set from the app over BLE (docs/wifi.md), and LAN direct
+/// always runs on WiFi (docs/lan.md).
+pub fn warn_removed_network_keys(config: &Config) {
+    for key in config.network.wifi.removed.keys() {
+        println!(
+            "\u{26a0}\u{fe0f}  [network.wifi].{key} is ignored: the WiFi network is set from the \
+             app over Bluetooth (docs/wifi.md). Remove it from config.toml."
+        );
+    }
+    if config.network.lan.is_some() {
+        println!(
+            "\u{26a0}\u{fe0f}  [network.lan] is ignored: LAN direct always runs while the device \
+             is on WiFi (docs/lan.md). Remove it from config.toml."
+        );
+    }
+}
+
 pub fn removed_mqtt_keys(mqtt: &MqttConfig) -> Vec<String> {
     mqtt.removed.keys().cloned().collect()
 }

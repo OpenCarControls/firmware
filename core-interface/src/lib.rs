@@ -35,6 +35,7 @@ mod simulation;
 mod types;
 mod validation;
 mod wall_clock;
+mod wifi;
 
 pub mod ble;
 
@@ -70,6 +71,14 @@ pub use mqtt_broker::{
     set_mqtt_broker_connection, set_mqtt_tls_support, try_take_mqtt_broker_to_store,
 };
 pub use types::{CanFilter, CanFrame, InboundCommand, StateAges, Transport, VehicleStatePayload};
+pub use wifi::{
+    ScannedWifiNetwork, WIFI_MAX_PASSWORD_BYTES, WIFI_MAX_SCAN_RESULTS, WIFI_MAX_SSID_BYTES,
+    WifiNetwork, clear_wifi_network_settings, encode_wifi_network, finish_wifi_scan, lte_state,
+    reset_wifi_for_tests, restore_wifi_network, set_lte_connection, set_wifi_connection,
+    set_wifi_supported, try_take_wifi_network_to_store, wifi_network, wifi_network_changed,
+    wifi_network_generation, wifi_network_ready, wifi_network_to_store, wifi_scan_answer,
+    wifi_scan_pending, wifi_scan_requested, wifi_state,
+};
 
 // Channels
 pub use channels::{

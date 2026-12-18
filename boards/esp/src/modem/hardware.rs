@@ -6,7 +6,7 @@
 //! active here so the modem stays awake), the ring pin (reserved in the config), and
 //! the phases of `lte_task`, which a sleeping phase will join. See docs/lte.md.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either, select};
 use embassy_net::{ConfigV4, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
@@ -32,6 +32,20 @@ use crate::status_leds;
 
 /// The UART the modem is on.
 pub type ModemUart = Uart<'static, Async>;
+
+use core_interface::proto::LteConnection;
+
+/// The last signal the modem reported, in dBm (`i32::MIN` for none), for `SystemState.lte`.
+static LAST_RSSI_DBM: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// Reports the LTE status to the app (`SystemState.lte`, docs/lte.md).
+fn report(connection: LteConnection) {
+    let rssi = LAST_RSSI_DBM.load(Ordering::Relaxed);
+    core_interface::set_lte_connection(connection, (rssi != i32::MIN).then_some(rssi));
+}
+
+/// The fatal bring-up error that isn't about the SIM.
+const APN_UNSENDABLE: &str = "the APN can't be sent to the modem";
 
 /// Read buffer between the UART and the AT/PPP layers.
 const RX_BUFFER: usize = 512;
@@ -290,13 +304,21 @@ async fn lte_task(
         dtr.set_active(true);
     }
 
+    // A failure stays reported while the next attempt runs, until it is fixed.
+    report(LteConnection::Connecting);
+    let mut modem_silent = false;
     loop {
         status_leds::set_flag(status_leds::FLAG_LTE, false);
 
         if !ensure_responsive(&mut at, &mut pins, &timings).await {
+            report(LteConnection::ModemNotResponding);
+            modem_silent = true;
             log::warn!("LTE: modem not answering, retrying in 10s");
             Timer::after(Duration::from_secs(10)).await;
             continue;
+        }
+        if core::mem::take(&mut modem_silent) {
+            report(LteConnection::Connecting);
         }
 
         match bring_up(&mut at, &settings, &timings, &mut pin_refused).await {
@@ -306,6 +328,11 @@ async fn lte_task(
                 continue;
             }
             Err(BringUpError::Fatal(reason)) => loop {
+                report(if reason == APN_UNSENDABLE {
+                    LteConnection::NoService
+                } else {
+                    LteConnection::SimError
+                });
                 log::error!("LTE: stopped until reboot: {}", reason);
                 Timer::after(Duration::from_secs(600)).await;
             },
@@ -334,11 +361,13 @@ async fn lte_task(
                 dns_servers,
             }));
             status_leds::set_flag(status_leds::FLAG_LTE, true);
+            report(LteConnection::Connected);
         });
         // Dropping the PPP session (the watchdog won) ends it and marks the link down.
         let ended = select(session, watch_ppp(stack)).await;
         stack.set_config_v4(ConfigV4::None);
         status_leds::set_flag(status_leds::FLAG_LTE, false);
+        report(LteConnection::Connecting);
         match ended {
             Either::First(Err(embassy_net_ppp::RunError::Terminated)) => {
                 log::warn!("LTE: PPP ended by the network")
@@ -445,8 +474,8 @@ async fn bring_up(
 
     unlock_sim(at, settings, pin_refused).await?;
 
-    let pdp = at::pdp_context(PDP_CID, settings.apn)
-        .map_err(|_| BringUpError::Fatal("the APN can't be sent to the modem"))?;
+    let pdp =
+        at::pdp_context(PDP_CID, settings.apn).map_err(|_| BringUpError::Fatal(APN_UNSENDABLE))?;
     if command(at, &pdp, 5000, |_| {}).await != Some(Final::Ok) {
         log::warn!("LTE: setting the APN failed");
         return Err(BringUpError::Retry);
@@ -475,6 +504,7 @@ async fn sim_state(at: &mut Channel) -> Option<SimState> {
     if result != Some(Final::Ok) {
         // `+CME ERROR: 10` is "SIM not inserted"; the SIM can also still be starting.
         log::warn!("LTE: SIM not ready ({:?}); is a SIM inserted?", result);
+        report(LteConnection::SimError);
     }
     state
 }
@@ -545,6 +575,7 @@ async fn wait_registered(at: &mut Channel, t: &ModemTimings) -> Result<(), Bring
                 log::info!("LTE: registration: {:?}", r);
                 if r == Registration::Denied {
                     log::warn!("LTE: the network denied registration; check the SIM's plan");
+                    report(LteConnection::NoService);
                 }
                 last = Some(r);
             }
@@ -554,6 +585,7 @@ async fn wait_registered(at: &mut Channel, t: &ModemTimings) -> Result<(), Bring
             let _ = command(at, "AT+CSQ", 2000, |line| {
                 if let Some(dbm) = at::parse_csq_dbm(line) {
                     log::info!("LTE: signal {:?} dBm", dbm);
+                    LAST_RSSI_DBM.store(dbm.map_or(i32::MIN, i32::from), Ordering::Relaxed);
                 }
             })
             .await;
@@ -565,6 +597,7 @@ async fn wait_registered(at: &mut Channel, t: &ModemTimings) -> Result<(), Bring
         "LTE: not registered after {} s",
         t.registration_timeout_ms / 1000
     );
+    report(LteConnection::NoService);
     Err(BringUpError::Retry)
 }
 

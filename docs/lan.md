@@ -2,16 +2,9 @@
 
 LAN direct lets the app reach the device on the local network with no server: it connects over TCP and runs the [secure channel](architecture.md#secure-channel) on that connection. The wire format (port, framing, discovery) is in the contracts' [`docs/lan.md`](https://github.com/OpenCarControls/contracts/blob/main/docs/lan.md); this page is how the firmware implements it.
 
-## Configuration
+## When it runs
 
-```toml
-[network.lan]
-enabled = true
-# port = 4734   # the contract's port when unset
-mdns = true
-```
-
-Off by default. It works on the PC board and on ESP builds that join WiFi, including those that also join LTE (LAN direct then runs on WiFi only). An LTE-only build never has it (a carrier network doesn't let the phone reach the device): xtask says so and leaves it out.
+Always, with nothing to configure: on the PC board (on the host's network), and on every ESP build with WiFi, including those that also join LTE (LAN direct then runs on WiFi only), whenever the device has an address on the [WiFi network](wifi.md) the app set. It listens on the contract's port and announces itself over mDNS. An LTE-only build never has it (a carrier network doesn't let the phone reach the device). xtask warns about an old `[network.lan]` table and ignores it.
 
 ## How it fits together
 
@@ -33,16 +26,16 @@ Nothing is served before the device has an identity: the handshake needs it, and
 
 ## ESP board
 
-With `[network.lan] enabled = true` on a WiFi build, xtask enables board-esp's `lan` feature and spawns `board_esp::start_lan` on the WiFi stack (`boards/esp/src/lan.rs`):
+On a WiFi build, xtask enables board-esp's `lan` feature and spawns `board_esp::start_lan` on the WiFi stack (`boards/esp/src/lan.rs`):
 
 *   **Connections:** one task per connection plus a spare (`LAN_MAX_CLIENTS + 1`), each with its own `TcpSocket` on the port. The spare accepts the connection after the last free slot, so `lan_accept` can give it the slot of a connection without a session, or refuse it. A connection runs its reader, its writer and a once-a-second `lan_should_close` check side by side; whichever ends first closes it. TCP keepalives every 20 s and a 60 s timeout drop a peer that vanished.
 *   **UDP discovery** on `LAN_UDP_DISCOVERY_PORT`, and **mDNS** on port 5353 in the group, with the responder above. The same task checks the address every 5 s (DHCP renewals, WiFi reconnections), reports it with `set_lan_address`, and on a new address joins the group again and announces twice, a second apart.
 *   **Sockets:** the stack gets `LAN_MAX_CLIENTS + 3` more (the connections, discovery, mDNS) next to MQTT, the CAN logger and DNS.
-*   **Cost:** each connection task holds 3 KB of TCP buffers and room for one frame; the logs say the free heap when a connection opens and closes, and how long each handshake took (`LAN: handshake answered in … ms`). That is how to measure it on a board: the flash cost is the difference between the image sizes of the same config with `[network.lan] enabled` on and off, the RAM cost shows in the free heap before the first connection and with one and two clients, and the handshake time in its log line.
+*   **Cost:** each connection task holds 3 KB of TCP buffers and room for one frame; the logs say the free heap when a connection opens and closes, and how long each handshake took (`LAN: handshake answered in … ms`). That is how to measure it on a board: the flash cost is the difference between the image sizes of a WiFi build and the same config with `[network.wifi] enabled = false`, less the WiFi stack, the RAM cost shows in the free heap before the first connection and with one and two clients, and the handshake time in its log line.
 
 ## Trying it
 
-`tools/lan_client.py` plays the app's part. With the PC firmware running the virtual car and `[network.lan] enabled = true`:
+`tools/lan_client.py` plays the app's part. With the PC firmware running the virtual car:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install noiseprotocol==0.3.1

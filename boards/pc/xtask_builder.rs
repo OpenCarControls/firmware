@@ -294,20 +294,11 @@ impl TargetBuilder for Builder {
             String::new()
         };
 
-        let lan = &config.network.lan;
-        if lan.port == Some(0) {
-            eprintln!("[network.lan].port must be > 0");
-            exit(1);
-        }
-        let lan_spawn = if lan.enabled {
-            format!(
-                "    spawner.spawn(board_pc::lan_task({port}, BLE_DEVICE_NAME_BASE, {mdns}).unwrap());\n",
-                port = lan.port_expr(),
-                mdns = lan.mdns,
-            )
-        } else {
-            String::new()
-        };
+        // LAN direct always runs, on the host's network (docs/lan.md).
+        crate::warn_removed_network_keys(config);
+        let lan_spawn =
+            "    spawner.spawn(board_pc::lan_task(core_interface::LAN_TCP_PORT, BLE_DEVICE_NAME_BASE, true).unwrap());\n"
+                .to_string();
 
         let template = fs::read_to_string("boards/pc/main.template.rs")
             .expect("\u{274c} Could not read boards/pc/main.template.rs");

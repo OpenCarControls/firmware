@@ -17,6 +17,7 @@ fn main() -> Result<()> {
     generate_lan_constants()?;
     generate_relay_constants()?;
     generate_broker_settings_constants()?;
+    generate_wifi_constants()?;
     generate_sealed_state_constants()?;
 
     Ok(())
@@ -607,4 +608,49 @@ fn generate_sealed_state_constants() -> Result<()> {
              pub const SEALED_STATE_REFRESH_MS: u64 = {refresh} * 1_000;\n"
         ),
     )
+}
+
+/// The limits of the WiFi network set over BLE and of a scan (`[wifi]`,
+/// docs/device-network.md in the contracts), for `wifi.rs`.
+fn generate_wifi_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let wifi = transport
+        .get("wifi")
+        .expect("transport.toml is missing [wifi]; update the contracts submodule");
+    let int = |key: &str| {
+        let v = wifi
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer wifi.{key}"));
+        assert!(v > 0 && v <= 255, "transport.toml wifi.{key} out of range");
+        v
+    };
+    let (max_ssid, min_password, max_password, max_results) = (
+        int("max_ssid_bytes"),
+        int("min_password_bytes"),
+        int("max_password_bytes"),
+        int("max_scan_results"),
+    );
+    assert!(
+        max_ssid == 32 && min_password == 8 && max_password == 64,
+        "transport.toml [wifi] password or SSID limits changed; update core_interface::wifi"
+    );
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("wifi_settings.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// Longest SSID, in bytes.\n\
+             pub const WIFI_MAX_SSID_BYTES: usize = {max_ssid};\n\
+             /// Shortest WPA passphrase, in bytes.\n\
+             pub const WIFI_MIN_PASSWORD_BYTES: usize = {min_password};\n\
+             /// Longest password (64 hex digits is the raw key), in bytes.\n\
+             pub const WIFI_MAX_PASSWORD_BYTES: usize = {max_password};\n\
+             /// Most networks a scan answers with.\n\
+             pub const WIFI_MAX_SCAN_RESULTS: usize = {max_results};\n"
+        ),
+    )?;
+    Ok(())
 }

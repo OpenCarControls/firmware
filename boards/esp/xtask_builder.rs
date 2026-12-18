@@ -326,9 +326,10 @@ fn select_uplink(
     Ok(uplink)
 }
 
-/// Whether LAN direct is built in: asked for, on a build that joins WiFi.
-fn lan_on_uplink(lan_enabled: bool, wifi_enabled: bool) -> bool {
-    lan_enabled && wifi_enabled
+/// Whether LAN direct is built in: on every build that joins WiFi (a carrier network
+/// doesn't let the phone reach the device).
+fn lan_on_uplink(uplink: Uplink) -> bool {
+    uplink.has_wifi()
 }
 
 /// The generated `main.rs` code that spawns the MQTT relay driver: on `net_stack`, with
@@ -742,8 +743,7 @@ impl TargetBuilder for Builder {
         cargo_toml.push_str("[dependencies]\n");
         cargo_toml.push_str("core-interface = { path = \"../core-interface\" }\n");
         crate::warn_removed_mqtt_keys(config);
-        // LAN direct runs on the WiFi stack, also in a build that joins LTE too.
-        let lan_enabled = lan_on_uplink(config.network.lan.enabled, config.network.wifi.enabled);
+        crate::warn_removed_network_keys(config);
         let lte = &config.network.lte;
         let uplink = select_uplink(
             config.network.wifi.enabled,
@@ -755,6 +755,8 @@ impl TargetBuilder for Builder {
             eprintln!("\u{274c} {e}");
             exit(1);
         });
+        // LAN direct runs on the WiFi stack, also in a build that joins LTE too.
+        let lan_enabled = lan_on_uplink(uplink);
         let mqtt_tls_built_in = esp_mqtt_tls(config.network.mqtt.tls_support, uplink)
         .unwrap_or_else(|e| {
             eprintln!("\u{274c} {e}");
@@ -814,25 +816,6 @@ impl TargetBuilder for Builder {
             .unwrap_or(transport.ble.service.name.as_str());
         let ble_device_name = escape_rust_string(ble_device_name);
 
-        let wifi_enabled = uplink.has_wifi();
-        if config.network.lan.enabled && !lan_enabled {
-            println!(
-                "\u{26a0}\u{fe0f}  [network.lan].enabled is ignored: LAN direct needs \
-                 [network.wifi].enabled = true (a carrier network doesn't let the phone reach \
-                 the device)."
-            );
-        }
-        let wifi_ssid = if wifi_enabled {
-            config.network.wifi.ssid.as_deref().unwrap_or_else(|| {
-                eprintln!("\u{274c} [network.wifi].ssid is required for the ESP board when [network.wifi].enabled=true");
-                exit(1);
-            })
-        } else {
-            ""
-        };
-        let wifi_ssid = escape_rust_string(wifi_ssid);
-        let wifi_password = escape_rust_string(config.network.wifi.password.as_deref().unwrap_or(""));
-
         let ble_constants = format!(
             "const BLE_DEVICE_NAME_BASE: &str = \"{ble_name}\";\n\
              const BLE_PAIRING_BUTTON_PIN: Option<u8> = {pair_btn};\n\
@@ -864,12 +847,6 @@ impl TargetBuilder for Builder {
         );
 
         let mut uplink_constants = String::new();
-        if uplink.has_wifi() {
-            uplink_constants.push_str(&format!(
-                "const WIFI_SSID: &str = \"{}\";\nconst WIFI_PASSWORD: &str = \"{}\";\n",
-                wifi_ssid, wifi_password
-            ));
-        }
         if uplink.has_lte() {
             check_lte_settings(lte).unwrap_or_else(|e| {
                 eprintln!("\u{274c} {e}");
@@ -901,8 +878,6 @@ impl TargetBuilder for Builder {
                 "    let net_stack = board_esp::init_wifi(\n",
                 "        &spawner,\n",
                 "        peripherals.WIFI,\n",
-                "        WIFI_SSID,\n",
-                "        WIFI_PASSWORD,\n",
                 "    );\n",
             ));
         }
@@ -949,13 +924,8 @@ impl TargetBuilder for Builder {
             String::new()
         };
 
-        let lan = &config.network.lan;
         let lan_spawn = if lan_enabled {
-            format!(
-                "    board_esp::start_lan(&spawner, net_stack, {port}, BLE_DEVICE_NAME_BASE, {mdns});\n",
-                port = lan.port_expr(),
-                mdns = lan.mdns,
-            )
+            "    board_esp::start_lan(&spawner, net_stack, core_interface::LAN_TCP_PORT, BLE_DEVICE_NAME_BASE, true);\n".to_string()
         } else {
             String::new()
         };
@@ -1399,10 +1369,11 @@ mod lte_tests {
     }
 
     #[test]
-    fn lan_needs_wifi() {
-        assert!(lan_on_uplink(true, true));
-        assert!(!lan_on_uplink(true, false));
-        assert!(!lan_on_uplink(false, true));
+    fn lan_runs_on_every_wifi_build() {
+        assert!(lan_on_uplink(Uplink::Wifi));
+        assert!(lan_on_uplink(Uplink::Both));
+        assert!(!lan_on_uplink(Uplink::Lte));
+        assert!(!lan_on_uplink(Uplink::None));
     }
 
     #[test]
