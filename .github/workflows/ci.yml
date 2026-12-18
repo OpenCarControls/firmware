@@ -123,6 +123,12 @@ jobs:
             cargo test -p "$pkg" -- --test-threads=1
             echo "::endgroup::"
           done
+          # The ESP32-C3 serves a single LAN connection (`lan-one-client`).
+          if echo " ${{ steps.crates.outputs.packages }} " | grep -q ' core-interface '; then
+            echo "::group::cargo test -p core-interface --features lan-one-client --test lan"
+            cargo test -p core-interface --features lan-one-client --test lan -- --test-threads=1
+            echo "::endgroup::"
+          fi
 
       - name: No testable changes
         if: steps.crates.outputs.packages == ''

@@ -224,11 +224,13 @@ fn publish_state() {
 // ── Connection slots ──────────────────────────────────────────────────────────
 
 #[test]
+#[cfg(not(feature = "lan-one-client"))]
 fn a_full_lan_refuses_new_connections_but_replaces_one_without_a_session() {
     boot();
     let owner = connect(OWNER_STATIC);
     let idle = lan_accept(now()).unwrap();
     assert_eq!(LAN_MAX_CLIENTS, 2, "the test assumes two slots");
+    assert_eq!(core_interface::LAN_CLIENTS, LAN_MAX_CLIENTS);
     // The idle connection has no session: a new one takes its slot.
     let newer = lan_accept(now()).expect("slot of the connection without a session");
     assert_eq!(newer.slot, idle.slot);
@@ -243,6 +245,23 @@ fn a_full_lan_refuses_new_connections_but_replaces_one_without_a_session() {
     // Once a connection closes, its slot is free again.
     lan_close(owner.conn);
     assert!(newest_session(owner.conn.link(), now()).is_none());
+    assert!(lan_accept(now()).is_some());
+}
+
+/// The ESP32-C3 serves one connection (`lan-one-client`): a second phone is refused
+/// while the first has a session, and takes the slot of one that has none.
+#[test]
+#[cfg(feature = "lan-one-client")]
+fn one_client_lan_refuses_a_second_phone_but_replaces_one_without_a_session() {
+    boot();
+    assert_eq!(core_interface::LAN_CLIENTS, 1);
+    let idle = lan_accept(now()).unwrap();
+    let owner_conn = lan_accept(now()).expect("slot of the connection without a session");
+    assert_eq!(owner_conn.slot, idle.slot);
+    assert!(lan_should_close(idle, now()));
+    let owner = handshake(owner_conn, OWNER_STATIC);
+    assert_eq!(lan_accept(now()), None);
+    lan_close(owner.conn);
     assert!(lan_accept(now()).is_some());
 }
 

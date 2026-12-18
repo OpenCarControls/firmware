@@ -49,7 +49,7 @@ const RECENT_EPHEMERALS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     /// A TCP connection on the LAN (`lan.rs`): `connection` is its slot, below
-    /// [`crate::LAN_MAX_CLIENTS`]. Its messages go to that slot's queue.
+    /// [`crate::LAN_CLIENTS`]. Its messages go to that slot's queue.
     Lan,
     /// The MQTT relay: its messages go to [`SECURE_TX_CHANNEL`].
     Relay,

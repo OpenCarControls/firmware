@@ -80,6 +80,8 @@ esp32c3 = [
     "hardware",
     "mqtt-tls",
     "lan",
+    # Each LAN connection costs ~8.8 KB of RAM; one leaves the heap a TLS broker needs.
+    "core-interface/lan-one-client",
     "esp-hal/esp32c3",
     "esp-println/esp32c3", "esp-println/jtag-serial",
     "esp-radio/esp32c3",
