@@ -13,8 +13,8 @@ mod hardware {
     use alloc::vec::Vec;
 
     use core_interface::{
-        FRAME_HANDSHAKE_INIT, LAN_MAX_CLIENTS, LAN_MDNS_GROUP, LAN_MDNS_PORT,
-        LAN_UDP_DISCOVERY_PORT, LanConnection, MAX_FRAME_BYTES,
+        FRAME_HANDSHAKE_INIT, LAN_CLIENTS, LAN_MDNS_GROUP, LAN_MDNS_PORT, LAN_UDP_DISCOVERY_PORT,
+        LanConnection, MAX_FRAME_BYTES,
     };
     use embassy_futures::select::{Either, Either3, select, select3};
     use embassy_net::tcp::TcpSocket;
@@ -28,7 +28,7 @@ mod hardware {
     use crate::network::NetStack;
 
     /// Connection tasks: one per client, and the spare.
-    const CONNECTION_TASKS: usize = LAN_MAX_CLIENTS + 1;
+    const CONNECTION_TASKS: usize = LAN_CLIENTS + 1;
     /// Sockets LAN direct adds to the stack: the connections, discovery and mDNS.
     pub(crate) const LAN_SOCKETS: usize = CONNECTION_TASKS + 2;
     /// Room for one whole frame and its length prefix.
@@ -69,7 +69,7 @@ mod hardware {
         spawner.spawn(lan_discovery_task(stack, port).unwrap());
         spawner.spawn(lan_address_task(stack, port, name, mdns).unwrap());
         log::info!(
-            "LAN: TCP port {port}, up to {LAN_MAX_CLIENTS} clients, UDP discovery on {LAN_UDP_DISCOVERY_PORT}, mDNS {}",
+            "LAN: TCP port {port}, up to {LAN_CLIENTS} clients, UDP discovery on {LAN_UDP_DISCOVERY_PORT}, mDNS {}",
             if mdns { "on" } else { "off" }
         );
     }

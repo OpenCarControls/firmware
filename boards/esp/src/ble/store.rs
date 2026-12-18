@@ -14,7 +14,8 @@
 //! (`power_cycle.rs`), which has to be written before the bonds are loaded.
 //!
 //! It also holds the MQTT broker settings a phone set over BLE (docs/mqtt-relay.md), with
-//! the broker's password and the client key.
+//! the broker's password and the client key, and the WiFi network a phone set over BLE
+//! (docs/wifi.md), with its password, in the access range.
 //!
 //! Storage layout: the bonds occupy the last two NOR flash sectors, the approval the
 //! two before them, the short-boot count the two before those and the broker settings the
@@ -143,6 +144,7 @@ mod hardware {
     const VALIDATIONS_KEY: u8 = 1;
     const IDENTITY_KEY: u8 = 2;
     const CLIENT_KEYS_KEY: u8 = 3;
+    const WIFI_KEY: u8 = 4;
     /// Large enough for the client keys of 8 phones (`encode_client_keys`, about 620
     /// bytes), the largest item in the range.
     const ACCESS_BUFFER_BYTES: usize = 768;
@@ -460,7 +462,32 @@ mod hardware {
             if !keys.is_empty() {
                 self.write_access_item(CLIENT_KEYS_KEY, &keys).await?;
             }
+            let wifi = core_interface::encode_wifi_network();
+            if !wifi.is_empty() {
+                self.write_access_item(WIFI_KEY, &wifi).await?;
+            }
             Ok(())
+        }
+
+        /// Load the WiFi network set over BLE, as `core_interface::restore_wifi_network`
+        /// takes it. Empty if there is none, or on any flash error: the phone sets it again.
+        pub(in crate::ble) async fn load_wifi_network(
+            &mut self,
+        ) -> heapless::Vec<u8, ACCESS_BUFFER_BYTES> {
+            self.load_access_item(WIFI_KEY, "WiFi network").await
+        }
+
+        /// Persist the WiFi network (`core_interface::wifi_network_to_store`, empty to
+        /// erase it). Like the approval, a failed write erases the range and writes
+        /// everything again.
+        pub(in crate::ble) async fn store_wifi_network(&mut self, bytes: &[u8]) -> Result<(), ()> {
+            if self.write_access_item(WIFI_KEY, bytes).await.is_ok() {
+                return Ok(());
+            }
+            log::warn!("WiFi network store: write failed, erasing its range and retrying");
+            let approval = self.load_can_rw_approval().await;
+            self.rewrite_access_range(approval, &core_interface::encode_phone_validations())
+                .await
         }
 
         /// Load the validated phones, as `core_interface::restore_phone_validations`

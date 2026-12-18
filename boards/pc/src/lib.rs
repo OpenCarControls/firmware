@@ -152,6 +152,9 @@ pub async fn system_command_task() {
             | Some(core_interface::proto::system_command::Action::ClearMqttBroker(_))
             | Some(core_interface::proto::system_command::Action::SetMqttClientCertificate(_))
             | Some(core_interface::proto::system_command::Action::GetStateKey(_))
+            | Some(core_interface::proto::system_command::Action::SetWifiNetwork(_))
+            | Some(core_interface::proto::system_command::Action::ClearWifiNetwork(_))
+            | Some(core_interface::proto::system_command::Action::ScanWifiNetworks(_))
             | None => {}
         }
     }

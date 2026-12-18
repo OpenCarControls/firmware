@@ -26,7 +26,7 @@ ring_pin = 3             # optional, reserved for wake-up (not used yet)
 
 # config.toml: the SIM
 [network.wifi]
-enabled = false          # or true to join WiFi too (see "WiFi and LTE together")
+enabled = false          # or true (the default) to join WiFi too (see "WiFi and LTE together")
 
 [network.lte]
 enabled = true
@@ -48,13 +48,17 @@ The modem's UART is `UART1`. `board-esp` keeps the control lines (`ControlPin`) 
 
 ## WiFi and LTE together
 
-With `[network.wifi]` and `[network.lte]` both enabled, the board joins both: WiFi at home, LTE on the road.
+With `[network.wifi]` and `[network.lte]` both enabled, the board joins both: WiFi at home, LTE on the road. The WiFi network is set from the app over Bluetooth (see [WiFi](wifi.md)); until it is, the board runs on LTE alone.
 
 *   The MQTT relay prefers WiFi, as long as the broker can be reached through it. It moves to LTE when WiFi drops, or when the broker doesn't answer over WiFi within 10 seconds (no internet, a login page, a DNS that gives another address). On LTE, once WiFi has stayed up for 20 seconds, so a car at the edge of the WiFi's range doesn't bounce between the two, it checks that the broker answers over WiFi and only then leaves LTE. After a failure it tries WiFi again 1 minute later, then 2, 4, 8 and every 15 minutes, starting over when WiFi drops (`boards/esp/src/uplink.rs`). Each move is a new broker connection: the app's sessions end and it handshakes again (see [MQTT relay](mqtt-relay.md)).
 *   LAN direct and the SavvyCAN logger run on WiFi only, as in a WiFi build.
 *   The modem stays online while the relay uses WiFi, so the fallback is immediate. That costs the SIM's idle data (a few PPP and DNS packets) and the modem's power.
 
 `mqtt_driver_task` takes the WiFi stack and the LTE stack as its fallback (`boards/esp/src/network.rs`).
+
+## Status
+
+The modem task reports the uplink to the app in `SystemState.lte` (BLE only, see the contracts' `docs/device-network.md`), through `core_interface::set_lte_connection`: `CONNECTING` while it starts the modem, registers and dials, `CONNECTED` once PPP has an address, `SIM_ERROR` for a missing or locked SIM or a PIN problem, `NO_SERVICE` when the network denies registration or it times out, and `MODEM_NOT_RESPONDING`. A failure stays reported while the next attempt runs, until the uplink is back. It carries the last signal the modem reported (`AT+CSQ`, polled while registering). The setup wizard uses it to offer a broker on an LTE-only device.
 
 ## Supported boards and modems
 

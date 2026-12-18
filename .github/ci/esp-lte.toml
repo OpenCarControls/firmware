@@ -82,12 +82,11 @@ interface = "vcan0"
 #    NETWORK CONFIGURATION
 # ===========================
 
+# WiFi: the network itself is set from the app over Bluetooth (the vehicle setup wizard,
+# or Settings), and kept in flash: nothing about it is compiled in (docs/wifi.md). LAN
+# direct runs whenever the device is on WiFi (docs/lan.md). Turn WiFi off only for an
+# LTE-only build short of RAM.
 [network.wifi]
-enabled = true
-ssid = "YourSSID"
-password = "YourPassword"
-
-[network.lan]
 enabled = true
 
 # LTE together with WiFi: the relay prefers WiFi and falls back to LTE. See docs/lte.md.

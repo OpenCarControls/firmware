@@ -315,6 +315,48 @@ fn handle_mqtt_broker(
     }
 }
 
+// ── WiFi ──────────────────────────────────────────────────────────────────────
+
+/// The WiFi network commands (`wifi.rs`). BLE only, from a validated phone.
+fn handle_wifi_network(
+    source_device_id: &[u8],
+    action: &proto::system_command::Action,
+) -> SystemAnswer {
+    use proto::system_command::Action;
+    let result = match action {
+        Action::SetWifiNetwork(cmd) => crate::wifi::set_wifi_network(source_device_id, cmd),
+        Action::ClearWifiNetwork(_) => crate::wifi::clear_wifi_network(source_device_id),
+        _ => return Ok(None),
+    };
+    result.map(|()| None).map_err(wifi_refusal)
+}
+
+fn wifi_refusal(e: crate::wifi::WifiError) -> Refusal {
+    use crate::wifi::WifiError;
+    match e {
+        WifiError::NotValidated => Refusal::not_validated(e.message()),
+        e => Refusal {
+            status: proto::CommandStatusCode::Failed,
+            message: e.message(),
+            result: e
+                .refusal()
+                .map(proto::system_command_result::Result::WifiRefusal),
+        },
+    }
+}
+
+/// Answers a `ScanWifiNetworksCommand` once the board's scan is done (`wifi.rs`): the
+/// networks it found, or a failure.
+pub(crate) async fn answer_wifi_scan(message_id: u64, networks: Option<proto::WifiNetworks>) {
+    let answer = match networks {
+        Some(networks) => Ok(Some(proto::system_command_result::Result::WifiNetworks(
+            networks,
+        ))),
+        None => Err(Refusal::failed("command failed: the WiFi scan failed")),
+    };
+    send_system_command_response(message_id, answer).await;
+}
+
 fn validation_refusal((error, data): crate::validation::Refused) -> Refusal {
     Refusal {
         status: proto::CommandStatusCode::Failed,
@@ -648,6 +690,19 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
             Some(proto::system_command::Action::GetStateKey(_)) => {
                 let result = handle_get_state_key(&source_device_id);
                 send_system_command_response(msg.message_id, result).await;
+            }
+            Some(
+                action @ (proto::system_command::Action::SetWifiNetwork(_)
+                | proto::system_command::Action::ClearWifiNetwork(_)),
+            ) => {
+                let result = handle_wifi_network(&source_device_id, &action);
+                send_system_command_response(msg.message_id, result).await;
+            }
+            Some(proto::system_command::Action::ScanWifiNetworks(_)) => {
+                // Answered by `answer_wifi_scan` once the board's scan is done.
+                if let Err(e) = crate::wifi::request_wifi_scan(&source_device_id, msg.message_id) {
+                    send_system_command_response(msg.message_id, Err(wifi_refusal(e))).await;
+                }
             }
             None => {}
         },

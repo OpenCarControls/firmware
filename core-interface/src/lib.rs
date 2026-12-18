@@ -35,6 +35,7 @@ mod simulation;
 mod types;
 mod validation;
 mod wall_clock;
+mod wifi;
 
 pub mod ble;
 
@@ -70,6 +71,14 @@ pub use mqtt_broker::{
     set_mqtt_broker_connection, set_mqtt_tls_support, try_take_mqtt_broker_to_store,
 };
 pub use types::{CanFilter, CanFrame, InboundCommand, StateAges, Transport, VehicleStatePayload};
+pub use wifi::{
+    ScannedWifiNetwork, WIFI_MAX_PASSWORD_BYTES, WIFI_MAX_SCAN_RESULTS, WIFI_MAX_SSID_BYTES,
+    WifiNetwork, clear_wifi_network_settings, encode_wifi_network, finish_wifi_scan, lte_state,
+    reset_wifi_for_tests, restore_wifi_network, set_lte_connection, set_wifi_connection,
+    set_wifi_supported, take_wifi_network, try_take_wifi_network_to_store, wifi_network,
+    wifi_network_changed, wifi_network_generation, wifi_network_ready, wifi_network_to_store,
+    wifi_scan_answer, wifi_scan_pending, wifi_scan_requested, wifi_state,
+};
 
 // Channels
 pub use channels::{
@@ -193,12 +202,13 @@ pub use wall_clock::{
 
 // LAN direct (the secure channel over TCP on the local network, UDP discovery)
 pub use lan::{
-    LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE, LAN_MDNS_TXT_DEVICE_ID,
-    LAN_MDNS_TXT_VERSION, LAN_PROBE_BYTES, LAN_PROBE_MAGIC, LAN_PROTOCOL_VERSION, LAN_REPLY_BYTES,
-    LAN_REPLY_MAGIC, LAN_SYSTEM_STATE_REPEAT_MS, LAN_TCP_PORT, LAN_UDP_DISCOVERY_PORT,
-    LanConnection, lan_accept, lan_address, lan_close, lan_discovery_reply, lan_frame_length_ok,
-    lan_is_open, lan_mdns_instance_name, lan_mdns_txt, lan_next_frame, lan_receive_frame,
-    lan_should_close, lan_try_next_frame, reset_lan_for_tests, set_lan_address,
+    LAN_CLIENTS, LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE,
+    LAN_MDNS_TXT_DEVICE_ID, LAN_MDNS_TXT_VERSION, LAN_PROBE_BYTES, LAN_PROBE_MAGIC,
+    LAN_PROTOCOL_VERSION, LAN_REPLY_BYTES, LAN_REPLY_MAGIC, LAN_SYSTEM_STATE_REPEAT_MS,
+    LAN_TCP_PORT, LAN_UDP_DISCOVERY_PORT, LanConnection, lan_accept, lan_address, lan_close,
+    lan_discovery_reply, lan_frame_length_ok, lan_is_open, lan_mdns_instance_name, lan_mdns_txt,
+    lan_next_frame, lan_receive_frame, lan_should_close, lan_try_next_frame, reset_lan_for_tests,
+    set_lan_address,
 };
 pub use lan_mdns::{LAN_MDNS_GROUP, LAN_MDNS_PORT, lan_mdns_announcement, lan_mdns_response};
 

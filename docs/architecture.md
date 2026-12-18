@@ -2,7 +2,7 @@
 
 Open Car Firmware is an embedded Rust monorepo for the hardware controller (ESP32 / Raspberry Pi). It handles CAN bus reading/writing, BLE/WiFi/LTE connections, and OTA updates.
 
-Related docs: [BLE](ble.md) · [CAN bus](can.md) · [LAN direct](lan.md) · [MQTT relay](mqtt-relay.md) · [LTE](lte.md) · [Vehicle commands](commands.md) · [Testing](testing.md) · [Releases & OTA](releases.md) · [Hardware setup](hardware-setup.md)
+Related docs: [BLE](ble.md) · [CAN bus](can.md) · [WiFi](wifi.md) · [LAN direct](lan.md) · [MQTT relay](mqtt-relay.md) · [LTE](lte.md) · [Vehicle commands](commands.md) · [Testing](testing.md) · [Releases & OTA](releases.md) · [Hardware setup](hardware-setup.md)
 
 ## Cargo workspace & xtask
 
@@ -160,9 +160,9 @@ Embassy is used freely inside `core-interface`. Boards adapt to it — not the o
 *   WiFi/MQTT is wired against **`esp-radio 0.18.0`**. There is no shared radio controller — BLE and WiFi initialise independently.
 *   `board-esp` enables esp-radio's `coex` feature: every ESP has a single 2.4 GHz RF front end, and without `coex` WiFi and BLE are not time-sliced and interfere with each other.
 *   BLE: `ble::controller::BleConnector::new(peripherals.BT, ble::Config::default())` (2 args, no `init_radio()` call).
-*   WiFi: `esp_radio::wifi::new(peripherals.WIFI, WifiControllerConfig::default())` returns `(controller, interfaces)`; use `interfaces.station` (not `.sta`); configure with `WifiModeConfig::Station(StationConfig::default().with_ssid(...).with_password(...))`.
-*   **Uplinks:** WiFi (`[network.wifi]`), LTE (`[network.lte]`, needs a `[hardware.esp.modem]`; see [LTE](lte.md)), or both. xtask generates the init of the preferred one (WiFi when enabled) as `net_stack`, and with both the LTE stack as `lte_stack`, passed to `mqtt_driver_task` as its fallback. LAN direct and the CAN logger run on `net_stack` when it is WiFi. With both disabled, xtask omits the network constants and the `mqtt_driver_task` spawn from the generated `main.rs`; `ble_transport_task` is always spawned.
-*   **LAN direct:** with `[network.lan] enabled = true` on a WiFi build, xtask enables `board-esp`'s `lan` feature (UDP and multicast in embassy-net) and spawns `start_lan` on `net_stack`: a task per connection and a spare, the UDP probe, and the address and mDNS task. An LTE build leaves it out. See [LAN direct](lan.md#esp-board).
+*   WiFi: `esp_radio::wifi::new(peripherals.WIFI, WifiControllerConfig::default())` returns `(controller, interfaces)`; use `interfaces.station` (not `.sta`); configure with `WifiModeConfig::Station(StationConfig::default().with_ssid(...).with_password(...))`. The network comes from the app over BLE, never from xtask (see [WiFi](wifi.md)).
+*   **Uplinks:** WiFi (`[network.wifi]`, on by default; the network itself is set over BLE), LTE (`[network.lte]`, needs a `[hardware.esp.modem]`; see [LTE](lte.md)), or both. xtask generates the init of the preferred one (WiFi when enabled) as `net_stack`, and with both the LTE stack as `lte_stack`, passed to `mqtt_driver_task` as its fallback. LAN direct and the CAN logger run on `net_stack` when it is WiFi. With both disabled, xtask omits the network constants and the `mqtt_driver_task` spawn from the generated `main.rs`; `ble_transport_task` is always spawned.
+*   **LAN direct:** on every WiFi build, xtask enables `board-esp`'s `lan` feature (UDP and multicast in embassy-net) and spawns `start_lan` on `net_stack`: a task per connection and a spare, the UDP probe, and the address and mDNS task. An LTE build leaves it out. See [LAN direct](lan.md#esp-board).
 *   **MQTT over TLS:** xtask enables `board-esp`'s `mqtt-tls` feature (MbedTLS, about 540 KB of flash) on every build with an uplink unless `[network.mqtt] tls_support = false`, so a `mqtts://` broker can be set over BLE; LTE builds require it. No broker or certificate is compiled in. TLS is optional hardening: the relay's frames are end-to-end encrypted either way. See [MQTT relay](mqtt-relay.md).
 *   With `embassy-net 0.9`, the stack handle is `Stack<'static>` and TCP sockets are created with `TcpSocket::new(*stack, ...)`.
 *   In the final binary crate, `esp-rtos` must enable `features = ["embassy", "esp-radio", "esp-alloc"]`; omitting `esp-radio` leads to unresolved `esp_rtos_*` linker errors.
@@ -172,7 +172,7 @@ Embassy is used freely inside `core-interface`. Boards adapt to it — not the o
 ### PC (`board-pc`)
 *   Compiled as `rlib`. `embassy-executor` with `platform-std` + `executor-thread` features, `embassy-time` with `std` feature, and `critical-section` with `std` feature all live in `.app_build`. No `tokio` — embassy's std driver covers timing and critical sections.
 *   CAN is implemented via SocketCAN (`socketcan` crate) using an `#[embassy_executor::task(pool_size = 4)]` per bus. Frame conversion between `socketcan` and `core-interface` types is extracted into `pub(crate) fn socketcan_to_core_frame` / `core_to_socketcan_frame` helpers for unit testing.
-*   LAN direct (`lan_task`, with `[network.lan] enabled = true`) polls non-blocking std sockets (TCP, the UDP probe) from one Embassy task, and announces over mDNS with `mdns-sd`, which runs its own thread. See [LAN direct](lan.md).
+*   LAN direct (`lan_task`, always spawned) polls non-blocking std sockets (TCP, the UDP probe) from one Embassy task, and announces over mDNS with `mdns-sd`, which runs its own thread. See [LAN direct](lan.md).
 *   `board-pc` is always `std`.
 
 ## `no_std` / test gating pattern

@@ -53,6 +53,9 @@ lan = [
     "embassy-net/multicast",
     "dep:esp-alloc",
 ]
+# LAN direct serving one phone at once instead of two: each connection costs ~8.8 KB of
+# RAM, which a TLS broker needs on the ESP32-C3. xtask enables it there.
+lan-one-client = ["lan", "core-interface/lan-one-client"]
 
 # Chip features — `hardware` (with `mqtt-tls` and `lan`) plus the chip on every ESP dependency, for rust-analyzer.
 # Selected automatically by `cargo xtask ide` from the MCU in config.toml.
@@ -79,7 +82,7 @@ esp32s3 = [
 esp32c3 = [
     "hardware",
     "mqtt-tls",
-    "lan",
+    "lan-one-client",
     "esp-hal/esp32c3",
     "esp-println/esp32c3", "esp-println/jtag-serial",
     "esp-radio/esp32c3",

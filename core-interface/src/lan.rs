@@ -33,6 +33,15 @@ use crate::secure_channel::{ChannelLink, FRAME_HANDSHAKE_RESPONSE, SessionHandle
 
 include!(concat!(env!("OUT_DIR"), "/lan.rs"));
 
+/// The LAN connections this build serves at once: the contract's
+/// [`LAN_MAX_CLIENTS`], or one with the `lan-one-client` feature, which boards short
+/// on RAM (the ESP32-C3) enable to leave heap for a TLS broker.
+pub const LAN_CLIENTS: usize = if cfg!(feature = "lan-one-client") {
+    1
+} else {
+    LAN_MAX_CLIENTS
+};
+
 /// Length of a discovery probe: magic, version, device key ID.
 pub const LAN_PROBE_BYTES: usize = 5 + crate::secure_channel::DEVICE_KEY_ID_BYTES;
 /// Length of a discovery reply: magic, version, device key ID, TCP port.
@@ -68,7 +77,7 @@ struct Slot {
     last_system: Option<(SessionHandle, proto::SystemState, u64)>,
 }
 
-static SLOTS: Mutex<CriticalSectionRawMutex, RefCell<[Slot; LAN_MAX_CLIENTS]>> =
+static SLOTS: Mutex<CriticalSectionRawMutex, RefCell<[Slot; LAN_CLIENTS]>> =
     Mutex::new(RefCell::new(
         [const {
             Slot {
@@ -79,24 +88,24 @@ static SLOTS: Mutex<CriticalSectionRawMutex, RefCell<[Slot; LAN_MAX_CLIENTS]>> =
                 availability_check: false,
                 last_system: None,
             }
-        }; LAN_MAX_CLIENTS],
+        }; LAN_CLIENTS],
     ));
 
 static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 
 /// Command responses for each connection's sessions, for [`lan_next_frame`] to seal.
 static LAN_TX: [Channel<CriticalSectionRawMutex, (SessionHandle, proto::DeviceToApp), 4>;
-    LAN_MAX_CLIENTS] = [const { Channel::new() }; LAN_MAX_CLIENTS];
+    LAN_CLIENTS] = [const { Channel::new() }; LAN_CLIENTS];
 
 /// Wakes a connection's [`lan_next_frame`]: something may be ready to send.
-static LAN_WAKE: [Signal<CriticalSectionRawMutex, ()>; LAN_MAX_CLIENTS] =
-    [const { Signal::new() }; LAN_MAX_CLIENTS];
+static LAN_WAKE: [Signal<CriticalSectionRawMutex, ()>; LAN_CLIENTS] =
+    [const { Signal::new() }; LAN_CLIENTS];
 
 static LAN_ADDRESS: Mutex<CriticalSectionRawMutex, RefCell<Option<String>>> =
     Mutex::new(RefCell::new(None));
 
 fn is_current(conn: LanConnection) -> bool {
-    conn.slot < LAN_MAX_CLIENTS
+    conn.slot < LAN_CLIENTS
         && SLOTS.lock(|slots| slots.borrow()[conn.slot].generation == conn.generation)
 }
 
@@ -123,7 +132,7 @@ pub fn lan_accept(now_ms: u64) -> Option<LanConnection> {
     let slot = match free {
         Some(slot) => slot,
         None => {
-            let slot = (0..LAN_MAX_CLIENTS).find(|&slot| {
+            let slot = (0..LAN_CLIENTS).find(|&slot| {
                 !crate::secure_channel::has_open_session(ChannelLink::lan(slot), now_ms)
             })?;
             free_slot(slot);
@@ -203,7 +212,7 @@ pub(crate) fn try_queue(slot: usize, session: SessionHandle, msg: proto::DeviceT
 /// Marks every open connection, and wakes it.
 fn for_each_open(mut mark: impl FnMut(&mut Slot)) {
     let open = SLOTS.lock(|slots| {
-        let mut open = [false; LAN_MAX_CLIENTS];
+        let mut open = [false; LAN_CLIENTS];
         for (i, slot) in slots.borrow_mut().iter_mut().enumerate() {
             if slot.generation != 0 {
                 mark(slot);
@@ -478,7 +487,7 @@ pub fn lan_mdns_instance_name(name: &str) -> Option<String> {
 
 /// Frees every slot, forgets the address and the discovery rate. For tests only.
 pub fn reset_lan_for_tests() {
-    for slot in 0..LAN_MAX_CLIENTS {
+    for slot in 0..LAN_CLIENTS {
         free_slot(slot);
         LAN_WAKE[slot].reset();
     }

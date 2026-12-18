@@ -28,6 +28,9 @@ zeroize = { version = "1", default-features = false }
 # `CommandAuthorization::for_tests`, for vehicle crate tests. Only enable it in
 # dev-dependencies: it lets code build a command authorization without the dispatcher.
 test-utils = []
+# Serve one LAN connection instead of the contract's `max_clients`, for boards short
+# on RAM (the ESP32-C3).
+lan-one-client = []
 
 [build-dependencies]
 prost-build = { workspace = true }

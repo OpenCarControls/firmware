@@ -131,57 +131,294 @@ mod hardware {
         runner.run().await;
     }
 
-    /// Internal task: manages WiFi association with automatic reconnect.
-    #[embassy_executor::task]
-    async fn wifi_connection_task(
-        mut controller: WifiController<'static>,
-        ssid: &'static str,
-        password: &'static str,
-    ) {
-        use embassy_time::{Duration, Timer};
+    /// How long the WiFi task waits before joining again after a failure or a drop.
+    const WIFI_RETRY: embassy_time::Duration = embassy_time::Duration::from_secs(5);
+    /// How long it waits for a DHCP address after joining before it counts as a failure.
+    const WIFI_DHCP_TIMEOUT: embassy_time::Duration = embassy_time::Duration::from_secs(20);
+    /// How often the signal is reported again while connected.
+    const WIFI_RSSI_REFRESH: embassy_time::Duration = embassy_time::Duration::from_secs(30);
+    /// How long a scan may take before it is answered as a failure.
+    const WIFI_SCAN_TIMEOUT: embassy_time::Duration = embassy_time::Duration::from_secs(10);
+    /// Most access points read from one scan, before `core_interface` keeps one per SSID.
+    const WIFI_SCAN_MAX_APS: usize = 40;
 
-        controller
-            .set_config(&WifiModeConfig::Station(
-                StationConfig::default()
-                    .with_ssid(String::from(ssid))
-                    .with_password(String::from(password).into()),
-            ))
-            .unwrap();
-
-        log::info!("WiFi: started");
-
-        loop {
-            log::info!("WiFi: connecting to '{}'", ssid);
-            match controller.connect_async().await {
-                Ok(_) => {
-                    log::info!("WiFi: connected");
-                    crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, true);
-                    let _ = controller.wait_for_disconnect_async().await;
-                    crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, false);
-                    log::warn!("WiFi: disconnected, reconnecting in 5s");
-                }
-                Err(e) => {
-                    crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, false);
-                    log::warn!("WiFi: connect failed: {:?}, retrying in 5s", e);
-                }
+    /// What a failed join means for the app (`WifiState.connection`), on a network with a
+    /// password (`secured`) or an open one.
+    fn wifi_failure(reason: esp_radio::wifi::DisconnectReason, secured: bool) -> WifiStatus {
+        use esp_radio::wifi::DisconnectReason as R;
+        match reason {
+            R::NoAccessPointFound | R::NoAccessPointFoundInRssiThreshold | R::BeaconTimeout => {
+                WifiStatus::NotFound
             }
-            Timer::after(Duration::from_secs(5)).await;
+            // How access points answer a wrong password: WPA2 times out the 4-way handshake,
+            // WPA3 fails the authentication.
+            R::AuthenticationFailed
+            | R::FourWayHandshakeTimeout
+            | R::HandshakeTimeout
+            | R::MicFailure => WifiStatus::WrongPassword,
+            // An Android hotspot answers some of the attempts with these instead.
+            R::AuthenticationLeave | R::AuthenticationExpired if secured => {
+                WifiStatus::WrongPassword
+            }
+            _ => WifiStatus::Failed,
         }
     }
 
-    /// Initialises the WiFi peripheral, creates the `embassy-net` stack, and
-    /// spawns the network runner and connection tasks. Returns a reference to
-    /// the stack that can be passed to `mqtt_driver_task`.
+    type WifiStatus = core_interface::proto::WifiConnection;
+
+    /// The station config for `network`: an open network accepts any security, a
+    /// password needs at least WPA.
+    fn station_config(network: &core_interface::WifiNetwork) -> WifiModeConfig {
+        use esp_radio::wifi::AuthenticationMethod;
+        let auth = if network.password.is_empty() {
+            AuthenticationMethod::None
+        } else {
+            AuthenticationMethod::Wpa
+        };
+        WifiModeConfig::Station(
+            StationConfig::default()
+                .with_ssid(network.ssid.clone())
+                .with_password(network.password.clone().into())
+                .with_auth_method(auth),
+        )
+    }
+
+    /// Scans for networks and answers every phone that asked (`ScanWifiNetworksCommand`).
+    async fn wifi_scan(controller: &mut WifiController<'static>) {
+        use core_interface::ScannedWifiNetwork;
+        use esp_radio::wifi::AuthenticationMethod as A;
+        use esp_radio::wifi::scan::ScanConfig;
+
+        log::info!("WiFi: scanning");
+        let config = ScanConfig::default().with_max(WIFI_SCAN_MAX_APS);
+        let scan = embassy_time::with_timeout(WIFI_SCAN_TIMEOUT, controller.scan_async(&config));
+        let found: Option<alloc::vec::Vec<ScannedWifiNetwork>> = match scan.await {
+            Ok(Ok(aps)) => Some(
+                aps.iter()
+                    .map(|ap| {
+                        let (secured, unsupported) = match ap.auth_method {
+                            None | Some(A::None) => (false, false),
+                            Some(
+                                A::Wpa
+                                | A::Wpa2Personal
+                                | A::WpaWpa2Personal
+                                | A::Wpa3Personal
+                                | A::Wpa2Wpa3Personal,
+                            ) => (true, false),
+                            // WEP, Enterprise, WAPI, OWE and newer modes.
+                            Some(_) => (true, true),
+                        };
+                        ScannedWifiNetwork {
+                            ssid: String::from(ap.ssid.as_str()),
+                            rssi_dbm: ap.signal_strength.into(),
+                            secured,
+                            unsupported,
+                        }
+                    })
+                    .collect(),
+            ),
+            Ok(Err(e)) => {
+                log::warn!("WiFi: scan failed: {:?}", e);
+                None
+            }
+            Err(_) => {
+                log::warn!("WiFi: scan timed out");
+                None
+            }
+        };
+        if let Some(found) = &found {
+            log::info!("WiFi: scan found {} access point(s)", found.len());
+        }
+        core_interface::finish_wifi_scan(found.as_deref()).await;
+    }
+
+    /// What ended a wait of the WiFi task.
+    enum WifiWake {
+        /// The network set over BLE changed.
+        Changed,
+        /// A phone asked for a scan.
+        Scan,
+        /// The thing waited for happened (a timer, a drop).
+        Done,
+    }
+
+    /// Waits for `done`, a change of the network, or a scan request.
+    async fn wifi_wait(done: impl core::future::Future) -> WifiWake {
+        use embassy_futures::select::{Either3, select3};
+        match select3(
+            done,
+            core_interface::wifi_network_changed(),
+            core_interface::wifi_scan_requested(),
+        )
+        .await
+        {
+            Either3::First(_) => WifiWake::Done,
+            Either3::Second(()) => WifiWake::Changed,
+            Either3::Third(()) => WifiWake::Scan,
+        }
+    }
+
+    /// Internal task: joins the WiFi network a phone set over BLE (docs/wifi.md), rejoins
+    /// after a drop, joins the new one when it changes, and scans when a phone asks. With
+    /// no network set, WiFi stays off but still scans.
+    #[embassy_executor::task]
+    async fn wifi_connection_task(mut controller: WifiController<'static>, stack: NetStack) {
+        use embassy_time::{Instant, Timer};
+
+        // The station must run to scan, joined or not.
+        if let Err(e) = controller.set_config(&WifiModeConfig::Station(StationConfig::default())) {
+            log::error!("WiFi: start failed: {:?}", e);
+        }
+        log::info!("WiFi: started");
+        core_interface::wifi_network_ready().await;
+
+        loop {
+            crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, false);
+            let (network, generation) = core_interface::take_wifi_network();
+            let Some(network) = network else {
+                core_interface::set_wifi_connection(WifiStatus::NotConfigured, None, None);
+                log::info!("WiFi: no network set");
+                if let WifiWake::Scan = wifi_wait(core::future::pending::<()>()).await {
+                    wifi_scan(&mut controller).await;
+                }
+                continue;
+            };
+            if let Err(e) = controller.set_config(&station_config(&network)) {
+                log::warn!("WiFi: config refused: {:?}", e);
+                core_interface::set_wifi_connection(WifiStatus::Failed, None, None);
+                if let WifiWake::Scan = wifi_wait(core::future::pending::<()>()).await {
+                    wifi_scan(&mut controller).await;
+                }
+                continue;
+            }
+
+            log::info!("WiFi: connecting to '{}'", network.ssid);
+            // A join isn't interrupted: it ends within seconds, and a scan can't run
+            // during it anyway.
+            let joined = controller.connect_async().await;
+            if core_interface::wifi_network_generation() != generation {
+                // The network changed during the join: what it ended with is about the old
+                // one, so don't report it; join the new one at once.
+                log::info!("WiFi: network changed while joining");
+                if controller.is_connected() {
+                    let _ = controller.disconnect_async().await;
+                }
+                continue;
+            }
+            let failure = match joined {
+                Ok(_) => {
+                    let dhcp =
+                        embassy_time::with_timeout(WIFI_DHCP_TIMEOUT, stack.wait_config_up());
+                    match wifi_wait(dhcp).await {
+                        WifiWake::Done if stack.is_config_up() => None,
+                        WifiWake::Done => {
+                            log::warn!("WiFi: joined, but no address from DHCP");
+                            Some(WifiStatus::Failed)
+                        }
+                        WifiWake::Changed => {
+                            let _ = controller.disconnect_async().await;
+                            continue;
+                        }
+                        WifiWake::Scan => {
+                            // Answered at once; the address is checked again below.
+                            wifi_scan(&mut controller).await;
+                            if stack.is_config_up() {
+                                None
+                            } else {
+                                let _ = embassy_time::with_timeout(
+                                    WIFI_DHCP_TIMEOUT,
+                                    stack.wait_config_up(),
+                                )
+                                .await;
+                                (!stack.is_config_up()).then_some(WifiStatus::Failed)
+                            }
+                        }
+                    }
+                }
+                Err(esp_radio::wifi::WifiError::Disconnected(info)) => {
+                    log::warn!("WiFi: connect failed: {:?}", info.reason);
+                    Some(wifi_failure(info.reason, !network.password.is_empty()))
+                }
+                Err(e) => {
+                    log::warn!("WiFi: connect failed: {:?}", e);
+                    Some(WifiStatus::Failed)
+                }
+            };
+
+            if failure.is_none() {
+                crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, true);
+                log::info!("WiFi: connected");
+                // Connected: report the address and the signal until the link drops or the
+                // network changes, scanning when asked.
+                let mut next_rssi = Instant::now();
+                let ended = loop {
+                    if Instant::now() >= next_rssi {
+                        let ip = stack
+                            .config_v4()
+                            .map(|c| alloc::format!("{}", c.address.address()));
+                        core_interface::set_wifi_connection(
+                            WifiStatus::Connected,
+                            controller.rssi().ok(),
+                            ip.as_deref(),
+                        );
+                        next_rssi = Instant::now() + WIFI_RSSI_REFRESH;
+                    }
+                    let drop = embassy_futures::select::select(
+                        controller.wait_for_disconnect_async(),
+                        Timer::at(next_rssi),
+                    );
+                    match wifi_wait(drop).await {
+                        WifiWake::Done => {
+                            if !controller.is_connected() {
+                                break None;
+                            }
+                        }
+                        WifiWake::Changed => break Some(()),
+                        WifiWake::Scan => wifi_scan(&mut controller).await,
+                    }
+                };
+                crate::status_leds::set_flag(crate::status_leds::FLAG_WIFI, false);
+                if ended.is_some() {
+                    log::info!("WiFi: network changed, leaving");
+                    let _ = controller.disconnect_async().await;
+                    continue;
+                }
+                log::warn!("WiFi: disconnected, reconnecting in 5s");
+                core_interface::set_wifi_connection(WifiStatus::Connecting, None, None);
+            } else if let Some(status) = failure {
+                core_interface::set_wifi_connection(status, None, None);
+                if controller.is_connected() {
+                    let _ = controller.disconnect_async().await;
+                }
+                log::warn!("WiFi: retrying in 5s");
+            }
+
+            // Wait before joining again; scan meanwhile, and join a new network at once.
+            let retry_at = Instant::now() + WIFI_RETRY;
+            loop {
+                match wifi_wait(Timer::at(retry_at)).await {
+                    WifiWake::Scan => wifi_scan(&mut controller).await,
+                    WifiWake::Changed | WifiWake::Done => break,
+                }
+            }
+        }
+    }
+
+    /// Initialises the WiFi peripheral, creates the `embassy-net` stack, and spawns the
+    /// network runner and the WiFi task, which joins the network a phone set over BLE
+    /// (none is compiled in). Returns the stack, for `mqtt_driver_task` and LAN direct.
     pub fn init_wifi(
         spawner: &embassy_executor::Spawner,
         wifi_peri: esp_hal::peripherals::WIFI<'static>,
-        ssid: &'static str,
-        password: &'static str,
     ) -> &'static NetStack {
         use static_cell::StaticCell;
 
         static RESOURCES: StaticCell<StackResources<NET_RESOURCES_SOCKETS>> = StaticCell::new();
         static STACK: StaticCell<NetStack> = StaticCell::new();
+
+        // Before the BLE task restores the stored network, so the state never says "no
+        // WiFi" on a board that has it.
+        core_interface::set_wifi_supported(true);
 
         let (controller, interfaces) =
             esp_radio::wifi::new(wifi_peri, WifiControllerConfig::default())
@@ -201,7 +438,7 @@ mod hardware {
         let stack_ref = STACK.init(stack);
 
         spawner.spawn(net_task(runner).unwrap());
-        spawner.spawn(wifi_connection_task(controller, ssid, password).unwrap());
+        spawner.spawn(wifi_connection_task(controller, *stack_ref).unwrap());
         // The wall clock, for the sealed retained state (docs/mqtt-relay.md).
         spawner.spawn(crate::sntp::sntp_task(*stack_ref).unwrap());
 
