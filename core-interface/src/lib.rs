@@ -69,7 +69,7 @@ pub use mqtt_broker::{
     public_key_sha256, reset_mqtt_broker_for_tests, restore_mqtt_broker,
     set_mqtt_broker_connection, set_mqtt_tls_support, try_take_mqtt_broker_to_store,
 };
-pub use types::{CanFilter, CanFrame, InboundCommand, Transport, VehicleStatePayload};
+pub use types::{CanFilter, CanFrame, InboundCommand, StateAges, Transport, VehicleStatePayload};
 
 // Channels
 pub use channels::{
@@ -245,7 +245,7 @@ pub use dispatch::{
 pub use routing::{
     ble_state_update, is_link_up, latest_ble_state, publish_single_state, publish_state_task,
     reset_latest_ble_state_for_tests, reset_links_for_tests, route_responses_task,
-    route_single_response, set_link_up,
+    route_single_response, set_link_up, state_ages_at,
 };
 
 // Simulation

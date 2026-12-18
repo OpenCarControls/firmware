@@ -64,4 +64,19 @@ pub struct VehicleStatePayload {
     pub basic: Vec<u8>,
     /// Encoded `AdvancedState` bytes — sent over BLE only.
     pub advanced: Vec<u8>,
+    /// Uptime (ms) when the vehicle last received a frame from the car (one that matches
+    /// its filters), `None` if it hasn't since boot or doesn't know. Sent as
+    /// `VehicleState.car_data_age_ms` (docs/state-freshness.md in the contracts).
+    pub car_data_at_ms: Option<u64>,
+}
+
+/// How old a basic state is, counted back from the time of the message that carries it
+/// (`VehicleState.basic_state_unchanged_ms` and `car_data_age_ms`, docs/state-freshness.md
+/// in the contracts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateAges {
+    /// Time since the basic state last changed.
+    pub basic_state_unchanged_ms: Option<u64>,
+    /// Time since the car last sent a frame.
+    pub car_data_age_ms: Option<u64>,
 }

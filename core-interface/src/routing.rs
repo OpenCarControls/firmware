@@ -9,7 +9,7 @@ use embassy_time::Instant;
 
 use crate::channels::{BLE_STATE_TX, BLE_TX_CHANNEL, CMD_RESP_CHANNEL, VEHICLE_STATE_CHANNEL};
 use crate::proto;
-use crate::types::{Transport, VehicleStatePayload};
+use crate::types::{StateAges, Transport, VehicleStatePayload};
 
 // ── Transport links ───────────────────────────────────────────────────────────
 
@@ -172,6 +172,7 @@ pub fn ble_state_update(
     timestamp_ms: u64,
     platform_id: u32,
     payload: VehicleStatePayload,
+    ages: StateAges,
 ) -> proto::DeviceToApp {
     proto::DeviceToApp {
         timestamp_ms,
@@ -183,10 +184,64 @@ pub fn ble_state_update(
                 vehicle_state: Some(proto::VehicleState {
                     basic_state_bytes: payload.basic,
                     advanced_state_bytes: payload.advanced,
+                    basic_state_unchanged_ms: ages.basic_state_unchanged_ms,
+                    car_data_age_ms: ages.car_data_age_ms,
                 }),
             },
         )),
     }
+}
+
+/// When (uptime, ms) the latest basic state last changed, and when the car last sent a
+/// frame, for [`state_ages_at`].
+#[derive(Clone, Copy, Default)]
+struct StateTimes {
+    basic_changed_at_ms: Option<u64>,
+    car_data_at_ms: Option<u64>,
+}
+
+static STATE_TIMES: Mutex<CriticalSectionRawMutex, core::cell::Cell<StateTimes>> =
+    Mutex::new(core::cell::Cell::new(StateTimes {
+        basic_changed_at_ms: None,
+        car_data_at_ms: None,
+    }));
+
+/// How old the latest basic state is at uptime `now_ms`: since when it is unchanged, and
+/// since when the car is silent (docs/state-freshness.md in the contracts). A time after
+/// `now_ms` counts as age 0.
+pub fn state_ages_at(now_ms: u64) -> StateAges {
+    let times = STATE_TIMES.lock(|times| times.get());
+    StateAges {
+        basic_state_unchanged_ms: times
+            .basic_changed_at_ms
+            .map(|at| now_ms.saturating_sub(at)),
+        car_data_age_ms: times.car_data_at_ms.map(|at| now_ms.saturating_sub(at)),
+    }
+}
+
+/// Records the times of a state published at `timestamp_ms`: it changed then unless its
+/// basic state is the one published before.
+fn record_state_times(payload: &VehicleStatePayload, timestamp_ms: u64) {
+    let unchanged = LATEST_BLE_STATE.lock(|latest| {
+        latest
+            .borrow()
+            .as_ref()
+            .and_then(|msg| match &msg.payload {
+                Some(proto::device_to_app::Payload::StateUpdate(update)) => {
+                    update.vehicle_state.as_ref()
+                }
+                _ => None,
+            })
+            .is_some_and(|vehicle| vehicle.basic_state_bytes == payload.basic)
+    });
+    STATE_TIMES.lock(|times| {
+        let mut next = times.get();
+        if !unchanged || next.basic_changed_at_ms.is_none() {
+            next.basic_changed_at_ms = Some(timestamp_ms);
+        }
+        next.car_data_at_ms = payload.car_data_at_ms;
+        times.set(next);
+    });
 }
 
 /// The last BLE state message published, so the BLE transport can resend it to
@@ -204,6 +259,7 @@ pub fn latest_ble_state() -> Option<proto::DeviceToApp> {
 /// Forgets the cached BLE state update. For use in tests only.
 pub fn reset_latest_ble_state_for_tests() {
     LATEST_BLE_STATE.lock(|latest| *latest.borrow_mut() = None);
+    STATE_TIMES.lock(|times| times.set(StateTimes::default()));
 }
 
 /// Publishes a single vehicle state update.
@@ -224,7 +280,8 @@ pub async fn publish_single_state(payload: VehicleStatePayload, timestamp_ms: u6
     let pid = crate::PLATFORM_ID.load(Ordering::Relaxed);
 
     // BLE: full state (basic + advanced)
-    let ble_msg = ble_state_update(timestamp_ms, pid, payload);
+    record_state_times(&payload, timestamp_ms);
+    let ble_msg = ble_state_update(timestamp_ms, pid, payload, state_ages_at(timestamp_ms));
     LATEST_BLE_STATE.lock(|latest| *latest.borrow_mut() = Some(ble_msg.clone()));
     BLE_STATE_TX.signal(ble_msg);
     // The secure channel's sessions: the basic state, sealed for each one when it is due.

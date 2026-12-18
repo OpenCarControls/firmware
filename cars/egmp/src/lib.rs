@@ -291,6 +291,7 @@ pub fn encode_state(state: &EgmpCarState) -> VehicleStatePayload {
     VehicleStatePayload {
         basic: basic.encode_to_vec(),
         advanced: advanced.encode_to_vec(),
+        car_data_at_ms: None,
     }
 }
 
@@ -516,7 +517,15 @@ pub async fn state_update_task() {
                     tick = tick.wrapping_add(1);
                 }
             }
-            encode_state(&state)
+            #[allow(unused_mut)]
+            let mut payload = encode_state(&state);
+            payload.car_data_at_ms = commands::CAR_ACTIVITY.last().map(|at| at.as_millis());
+            // A simulated car is always awake.
+            #[cfg(debug_assertions)]
+            if core_interface::is_simulation_enabled() {
+                payload.car_data_at_ms = Some(Instant::now().as_millis());
+            }
+            payload
         };
         VEHICLE_STATE_CHANNEL.sender().send(payload).await;
         Timer::after(STATE_MIN_PUBLISH_INTERVAL).await;
@@ -622,7 +631,11 @@ mod tests {
             regen_level: Some(u32::MAX),
         };
 
-        let msg = core_interface::ble_state_update(u64::MAX, u32::MAX, encode_state(&state));
+        let ages = core_interface::StateAges {
+            basic_state_unchanged_ms: Some(u64::MAX),
+            car_data_age_ms: Some(u64::MAX),
+        };
+        let msg = core_interface::ble_state_update(u64::MAX, u32::MAX, encode_state(&state), ages);
         let limit = core_interface::ble::BLE_MAX_MESSAGE_BYTES;
         assert!(
             msg.encoded_len() <= limit,
