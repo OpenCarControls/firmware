@@ -54,6 +54,12 @@ updates:
         versions: [">= 0.20"]
       - dependency-name: "esp-bootloader-esp-idf"
         versions: [">= 0.6"]
+      # trouble-host 0.6 takes a rand_core 0.6 RNG (boards/esp/src/ble/transport.rs).
+      # This also holds `rand_core_010`, the 0.10 copy for mbedtls-rs: Dependabot
+      # can't tell the two apart, so move that one with mbedtls-rs. Lift once
+      # trouble-host moves to a newer rand_core.
+      - dependency-name: "rand_core"
+        versions: [">= 0.7"]
 
   - package-ecosystem: github-actions
     directory: /
