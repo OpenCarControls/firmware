@@ -332,6 +332,15 @@ fn lan_on_uplink(uplink: Uplink) -> bool {
     uplink.has_wifi()
 }
 
+/// The board-esp feature that builds LAN direct in: the ESP32-C3 serves one phone at once,
+/// to leave a TLS broker the heap it needs (docs/lan.md).
+fn lan_feature(mcu: &str) -> &'static str {
+    match mcu {
+        "esp32c3" => "lan-one-client",
+        _ => "lan",
+    }
+}
+
 /// The generated `main.rs` code that spawns the MQTT relay driver: on `net_stack`, with
 /// `lte_stack` as the fallback when the build joins both networks.
 fn mqtt_driver_spawn_code(uplink: Uplink) -> String {
@@ -762,12 +771,14 @@ impl TargetBuilder for Builder {
             eprintln!("\u{274c} {e}");
             exit(1);
         });
+        let lan_feature_name;
         let mut board_features = vec!["\"hardware\""];
         if mqtt_tls_built_in {
             board_features.push("\"mqtt-tls\"");
         }
         if lan_enabled {
-            board_features.push("\"lan\"");
+            lan_feature_name = format!("\"{}\"", lan_feature(&esp_hw.mcu));
+            board_features.push(&lan_feature_name);
         }
         let board_features = board_features.join(", ");
         cargo_toml.push_str(&format!(
@@ -1374,6 +1385,14 @@ mod lte_tests {
         assert!(lan_on_uplink(Uplink::Both));
         assert!(!lan_on_uplink(Uplink::Lte));
         assert!(!lan_on_uplink(Uplink::None));
+    }
+
+    #[test]
+    fn the_c3_serves_one_lan_client() {
+        assert_eq!(lan_feature("esp32c3"), "lan-one-client");
+        for mcu in ["esp32", "esp32s3", "esp32c6"] {
+            assert_eq!(lan_feature(mcu), "lan");
+        }
     }
 
     #[test]
