@@ -142,8 +142,9 @@ mod hardware {
     /// Most access points read from one scan, before `core_interface` keeps one per SSID.
     const WIFI_SCAN_MAX_APS: usize = 40;
 
-    /// What a failed join or a drop means for the app (`WifiState.connection`).
-    fn wifi_failure(reason: esp_radio::wifi::DisconnectReason) -> WifiStatus {
+    /// What a failed join means for the app (`WifiState.connection`), on a network with a
+    /// password (`secured`) or an open one.
+    fn wifi_failure(reason: esp_radio::wifi::DisconnectReason, secured: bool) -> WifiStatus {
         use esp_radio::wifi::DisconnectReason as R;
         match reason {
             R::NoAccessPointFound | R::NoAccessPointFoundInRssiThreshold | R::BeaconTimeout => {
@@ -155,6 +156,10 @@ mod hardware {
             | R::FourWayHandshakeTimeout
             | R::HandshakeTimeout
             | R::MicFailure => WifiStatus::WrongPassword,
+            // An Android hotspot answers some of the attempts with these instead.
+            R::AuthenticationLeave | R::AuthenticationExpired if secured => {
+                WifiStatus::WrongPassword
+            }
             _ => WifiStatus::Failed,
         }
     }
@@ -332,7 +337,7 @@ mod hardware {
                 }
                 Err(esp_radio::wifi::WifiError::Disconnected(info)) => {
                     log::warn!("WiFi: connect failed: {:?}", info.reason);
-                    Some(wifi_failure(info.reason))
+                    Some(wifi_failure(info.reason, !network.password.is_empty()))
                 }
                 Err(e) => {
                     log::warn!("WiFi: connect failed: {:?}", e);
