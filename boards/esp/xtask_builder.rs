@@ -817,6 +817,13 @@ impl TargetBuilder for Builder {
         // misleading infinite-recursion trace seen in the backtrace.
         cargo_toml.push_str("\n[profile.dev]\nopt-level = \"s\"\ndebug = true\n");
 
+        // Release-profile: an update over BLE needs two copies of the image in flash, and on
+        // a 4 MB chip Cargo's defaults make it too large for that. Both parts are needed:
+        // fat LTO in one unit, and optimizing for size.
+        cargo_toml.push_str(
+            "\n[profile.release]\nopt-level = \"s\"\nlto = \"fat\"\ncodegen-units = 1\n",
+        );
+
         // Build .app_build/src/main.rs from template
         // Generate network constants and WiFi/MQTT driver spawn
 
