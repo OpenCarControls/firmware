@@ -64,4 +64,13 @@ pub fn get_builder(board: &str) -> Box<dyn TargetBuilder> {{
     let out_dir = env::var_os("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("board_registry.rs");
     fs::write(&dest_path, generated_code).unwrap();
+
+    // The firmware package format, for `cargo xtask package`.
+    println!("cargo:rerun-if-changed=../contracts/opencar/core/v1/firmware.proto");
+    prost_build::Config::new()
+        .compile_protos(
+            &["../contracts/opencar/core/v1/firmware.proto"],
+            &["../contracts/"],
+        )
+        .expect("Failed to compile contracts/opencar/core/v1/firmware.proto");
 }

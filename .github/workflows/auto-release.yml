@@ -19,6 +19,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # What every platform's firmware is built from, besides its own cars/ directory.
+  SHARED_PATHS: core-interface/ boards/ hardware-profiles/ contracts xtask/ build-utils/ Cargo.toml Cargo.lock config.toml.example
+
 jobs:
   tag:
     name: Compute and create release tags
@@ -114,10 +118,7 @@ jobs:
 
             # ── 2. Check if any relevant paths changed since the last tag ───
             CHANGED=$(git diff --name-only "$BASE_REF" HEAD -- \
-              "cars/${PLATFORM}/" \
-              "core-interface/" \
-              "boards/" \
-              "hardware-profiles/" \
+              "cars/${PLATFORM}/" $SHARED_PATHS \
               || true)
 
             if [ "$FORCE_ALL" != "true" ] && [ -z "$CHANGED" ]; then
@@ -134,10 +135,7 @@ jobs:
 
             # ── 3. Determine bump level from conventional commits ───────────
             COMMITS=$(git log "${BASE_REF}..HEAD" --pretty=format:"%s" -- \
-              "cars/${PLATFORM}/" \
-              "core-interface/" \
-              "boards/" \
-              "hardware-profiles/" \
+              "cars/${PLATFORM}/" $SHARED_PATHS \
               || true)
 
             BUMP="patch"
@@ -263,7 +261,14 @@ jobs:
             exit 1
           }
 
-      - name: Build an ESP image for each hardware profile
+      # Before the signing key is in the environment, so that no dependency's build script
+      # sees it. xtask keeps it from the firmware's build too.
+      - name: Build xtask
+        run: cargo build --package xtask
+
+      - name: Build the files for each hardware profile
+        env:
+          OPENCAR_FIRMWARE_SIGNING_KEY: ${{ secrets.OPENCAR_FIRMWARE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           PLATFORM="${{ matrix.platform }}"
@@ -274,21 +279,21 @@ jobs:
             exit 1
           }
 
-          : > assets.txt
+          rm -rf dist
           # fd 3, so nothing in the loop can read the profile list from stdin.
-          while IFS=$'\t' read -r -u 3 PROFILE MCU TRIPLE; do
+          while IFS=$'\t' read -r -u 3 PROFILE MCU _; do
             echo "::group::${PROFILE} (${MCU})"
             sed "s/^hardware_profile = .*/hardware_profile = \"${PROFILE}\"/" config.toml.example > config.toml
-            cargo xtask build --platform "$PLATFORM" --production
-
-            OUT="open-car-${PLATFORM}-${PROFILE}-v${VERSION}.bin"
-            espflash save-image --chip "$MCU" --merge ".app_build/target/${TRIPLE}/release/app-build" "./$OUT"
-            echo "$OUT" >> assets.txt
+            # An image to flash and, for the devices that support it, a signed update for
+            # the app (docs/releases.md).
+            cargo xtask package --platform "$PLATFORM" --production --version "$VERSION"
             echo "::endgroup::"
           done 3< profiles.tsv
+          ls -l dist
 
       - name: Compute checksums
-        run: xargs sha256sum < assets.txt > checksums.sha256
+        working-directory: dist
+        run: sha256sum -- * > ../checksums.sha256
 
       - name: Generate release notes
         id: notes
@@ -310,7 +315,7 @@ jobs:
               echo "Generating notes from ${PREV_TAG}..${CURRENT_TAG}" >&2
               COMMITS=$(git log "${PREV_TAG}..${CURRENT_TAG}" \
                 --pretty=format:"%s" \
-                -- "cars/${PLATFORM}/" "core-interface/" "boards/" "hardware-profiles/" \
+                -- "cars/${PLATFORM}/" $SHARED_PATHS \
                 | head -100)
 
               FEATURES=$(echo "$COMMITS" | grep -iE '^feat(\(.+\))?!?:' | sed 's/^/- /' || true)
@@ -339,8 +344,7 @@ jobs:
           VERSION="${{ matrix.version }}"
           TAG="${{ matrix.tag }}"
 
-          mapfile -t ASSETS < assets.txt
           gh release create "$TAG" \
             --title "${PLATFORM_TITLE} v${VERSION}" \
             --notes-file release_notes.txt \
-            "${ASSETS[@]}" checksums.sha256
+            dist/* checksums.sha256

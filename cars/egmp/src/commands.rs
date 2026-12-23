@@ -18,7 +18,7 @@ use embassy_time::Duration;
 
 use crate::CAR_STATE;
 use crate::EgmpCarState;
-use crate::proto::{self, basic_command::Action};
+use crate::proto::{self, advanced_state::Gear, basic_command::Action};
 
 /// When a CAN frame that matched the vehicle filters last arrived (touched by `can_rx_task`).
 /// Any matching frame counts, not only the ones that feed the fact a command needs; this is
@@ -221,13 +221,28 @@ pub fn advanced_availability(
     alloc::vec![(command_id::BATTERY_PRECONDITIONING, availability(accepted))]
 }
 
+/// Whether the car is in park, for the firmware update, which waits for it
+/// (`core_interface::report_car_parked`). `None` with no car: the bus is quiet, and the gear
+/// was last in park or never seen. A bus that goes quiet in another gear is not a parked
+/// car, and neither is a car awake whose gear isn't known yet.
+fn car_parked(gear: Option<Gear>, state_age: Option<Duration>) -> Option<bool> {
+    let awake = state_age.is_some_and(|age| age <= MAX_STATE_AGE);
+    match gear {
+        Some(Gear::Park) => awake.then_some(true),
+        Some(_) => Some(false),
+        None => awake.then_some(false),
+    }
+}
+
 /// Evaluates every command against the live car state and tells `core-interface`, which
-/// publishes it to the app. Called about once a second by `state_update_task`.
+/// publishes it to the app, and whether the car is in park. Called about once a second by
+/// `state_update_task`.
 pub async fn report_availability() {
     let snapshot = Snapshot::capture(&CAR_ACTIVITY);
     let manual_requested = crate::preconditioning::is_requested();
     let (basic, advanced) = {
         let state = CAR_STATE.lock().await;
+        core_interface::report_car_parked(car_parked(state.gear, snapshot.state_age));
         (
             basic_availability(&state, &snapshot),
             advanced_availability(&state, manual_requested, &snapshot),
@@ -502,6 +517,20 @@ mod tests {
         core_interface::set_can_dev_write_unlocked(true).unwrap();
         assert!(!core_interface::set_can_read_only(false));
         CAR_ACTIVITY.touch_at(Instant::now());
+    }
+
+    #[test]
+    fn only_a_car_in_park_or_no_car_counts_as_parked() {
+        let awake = Some(Duration::from_secs(1));
+        let asleep = Some(MAX_STATE_AGE + Duration::from_secs(1));
+        assert_eq!(car_parked(Some(Gear::Park), awake), Some(true));
+        assert_eq!(car_parked(Some(Gear::Park), asleep), None);
+        assert_eq!(car_parked(None, None), None);
+        assert_eq!(car_parked(None, awake), Some(false));
+        for age in [awake, asleep] {
+            assert_eq!(car_parked(Some(Gear::Drive), age), Some(false));
+            assert_eq!(car_parked(Some(Gear::Neutral), age), Some(false));
+        }
     }
 
     fn encode(action: Action) -> alloc::vec::Vec<u8> {

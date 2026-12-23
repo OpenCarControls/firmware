@@ -167,4 +167,6 @@ The two sectors before the approval hold the count of short boots for the [bond 
 
 The four sectors before the short-boot count hold the [MQTT broker settings](mqtt-relay.md#broker-settings) a phone set over BLE (`encode_mqtt_broker()`, with the broker's password), in chunks of 1 KB and a count written last, restored before the BLE stack starts (which also lets the MQTT driver start) and rewritten whole on each change (`mqtt_broker_to_store()`). The bond reset by power-cycling erases them too. The PC board keeps them in `[hardware.pc] mqtt_broker_file`.
 
-**Current caveat:** persistence uses fixed end-of-flash regions (last ten sectors), not dedicated partitions. Move to partition-table-backed regions when the OTA partition layout is introduced.
+The access range also holds the vehicle platform its content is for (`load_platform_id()`): the approval and the validations of another platform aren't restored, see [Moving to another car](ota.md#moving-to-another-car).
+
+These ranges are counted from the end of the flash. On a chip that can be updated over Bluetooth, the partition table keeps them out of the firmware slots (`settings` in `boards/esp/partitions.csv`).

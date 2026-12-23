@@ -1,0 +1,11 @@
+# Flash layout of a device that can update its firmware over Bluetooth, for 4 MB of flash
+# (docs/ota.md). It can't change once devices are out: an update can't replace it.
+# Name,     Type, SubType,   Offset,   Size
+nvs,        data, nvs,       0x9000,   0x4000
+otadata,    data, ota,       0xd000,   0x2000
+phy_init,   data, phy,       0xf000,   0x1000
+ota_0,      app,  ota_0,     0x10000,  0x1f0000
+ota_1,      app,  ota_1,     0x200000, 0x1f0000
+# The bonds, keys and settings, which the firmware finds from the end of the flash
+# (boards/esp/src/ble/store.rs).
+settings,   data, undefined, 0x3f0000, 0x10000

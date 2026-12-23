@@ -34,6 +34,7 @@ cargo xtask build --board pc               # override the board (pc | esp)
 cargo xtask build --board esp --debug      # unoptimised, for the VS Code probe-rs debugger
 cargo xtask run                            # run (PC board only); add --debug for the vehicle simulation
 cargo xtask flash --port /dev/ttyACM0      # build and flash (ESP)
+cargo xtask package                        # flash image and signed update, in dist/ (ESP)
 cargo xtask clippy                         # run clippy on the generated app crate
 cargo xtask test                           # run all host tests
 ```
@@ -101,7 +102,7 @@ The firmware is a Cargo workspace of independently compiled crates that cooperat
 | `cars/*` | Vehicle logic: CAN decoding, command handling, state encoding |
 | `xtask` | Build orchestrator: reads `config.toml`, generates `.app_build/`, invokes cargo |
 
-Details: [Architecture](docs/architecture.md) · [BLE](docs/ble.md) · [CAN bus](docs/can.md) · [LAN direct](docs/lan.md) · [WiFi](docs/wifi.md) · [LTE](docs/lte.md) · [MQTT relay](docs/mqtt-relay.md) · [Vehicle commands](docs/commands.md)
+Details: [Architecture](docs/architecture.md) · [BLE](docs/ble.md) · [CAN bus](docs/can.md) · [LAN direct](docs/lan.md) · [WiFi](docs/wifi.md) · [LTE](docs/lte.md) · [MQTT relay](docs/mqtt-relay.md) · [Vehicle commands](docs/commands.md) · [Firmware updates](docs/ota.md)
 
 ## 📂 Project Structure
 
@@ -134,9 +135,9 @@ When running `cargo test -p <crate>` directly, pass `-- --test-threads=1`: the c
 
 ## 📦 Releases
 
-CI runs `fmt`, diff-based host tests, and `clippy` plus full builds for both `esp` and `pc` on every affected vehicle platform. On every push to `main`, `auto-release.yml` tags each platform with changes as `car-<platform>-v<semver>` (bumped from the conventional commits); `release-plz` is not used yet. Release builds attach one ESP image per hardware profile to a GitHub Release. CI also publishes a static OTA `manifest.json` with a `min_app_version` compatibility matrix.
+CI runs `fmt`, diff-based host tests, and `clippy` plus full builds for both `esp` and `pc` on every affected vehicle platform. On every push to `main`, `auto-release.yml` tags each platform with changes as `car-<platform>-v<semver>` (bumped from the conventional commits); `release-plz` is not used yet. Each GitHub Release has, per hardware profile, a flash image and a signed update. The app installs these releases over Bluetooth, on the devices that support it (see [Firmware updates](docs/ota.md)).
 
-To produce a flashable `.bin` yourself, or for the details of versioning and OTA, see [Releases, flash images & OTA](docs/releases.md).
+To produce a flashable `.bin` yourself, or for the details of versioning, see [Releases & flash images](docs/releases.md).
 
 ## 🤝 Contributing
 

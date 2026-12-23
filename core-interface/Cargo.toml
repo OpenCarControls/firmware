@@ -23,6 +23,8 @@ x25519-dalek = { version = "2.0", default-features = false, features = ["static_
 blake2 = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 zeroize = { version = "1", default-features = false }
+# Checks the signature of a firmware update.
+ed25519-dalek = { version = "2.2", default-features = false }
 
 [features]
 # `CommandAuthorization::for_tests`, for vehicle crate tests. Only enable it in
@@ -40,6 +42,8 @@ toml = { workspace = true }
 # Reads the secure channel's test vectors from the contracts.
 serde_json = "1"
 x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets"] }
+# Signs the firmware updates of the tests.
+ed25519-dalek = { version = "2.2", default-features = false }
 # The integration tests use the `test-utils` helpers.
 core-interface = { path = ".", features = ["test-utils"] }
 critical-section = { workspace = true }

@@ -19,8 +19,8 @@
 //!
 //! Storage layout: the bonds occupy the last two NOR flash sectors, the approval the
 //! two before them, the short-boot count the two before those and the broker settings the
-//! four before those (fixed end-of-flash regions — see docs/ble.md for the planned
-//! migration to named partitions).
+//! four before those. On a device with two firmware slots, the partition table
+//! (`boards/esp/partitions.csv`) reserves the end of the flash for them as `settings`.
 
 use sequential_storage::map::{SerializationError, Value};
 use trouble_host::connection::SecurityLevel;
@@ -145,6 +145,8 @@ mod hardware {
     const IDENTITY_KEY: u8 = 2;
     const CLIENT_KEYS_KEY: u8 = 3;
     const WIFI_KEY: u8 = 4;
+    /// The platform whose car the approval and the validations are for.
+    const PLATFORM_KEY: u8 = 5;
     /// Large enough for the client keys of 8 phones (`encode_client_keys`, about 620
     /// bytes), the largest item in the range.
     const ACCESS_BUFFER_BYTES: usize = 768;
@@ -192,6 +194,34 @@ mod hardware {
                 short_boots_range,
                 broker_range,
             }
+        }
+
+        /// The flash itself, for the firmware slots.
+        pub(in crate::ble) fn flash(&mut self) -> &mut S {
+            self.storage
+        }
+
+        /// The platform the settings of the car are for: that of the last firmware that
+        /// was confirmed. `None` if none was recorded.
+        pub(in crate::ble) async fn load_platform_id(&mut self) -> Option<u32> {
+            let bytes = self.load_access_item(PLATFORM_KEY, "Platform").await;
+            Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?))
+        }
+
+        /// Records the running platform. If the settings were those of another car, erases
+        /// what belonged to it (the approval and the validations) except what this firmware
+        /// has already set for the new one. Called once everything in the range is restored.
+        pub(in crate::ble) async fn claim_for_platform(&mut self) -> Result<(), ()> {
+            self.store_can_rw_approval(core_interface::approved_car())
+                .await?;
+            self.store_phone_validations(&core_interface::encode_phone_validations())
+                .await?;
+            self.write_platform_id().await
+        }
+
+        async fn write_platform_id(&mut self) -> Result<(), ()> {
+            self.write_access_item(PLATFORM_KEY, &core_interface::platform_id().to_le_bytes())
+                .await
         }
 
         /// Load the MQTT broker settings set over BLE, as
@@ -432,9 +462,9 @@ mod hardware {
             })
         }
 
-        /// Erases the access range, then writes the approval, the validations, and the
-        /// device identity and client keys `core-interface` holds now: the range holds
-        /// nothing else.
+        /// Erases the access range, then writes the approval, the validations, the running
+        /// platform, and the device identity, client keys and WiFi network
+        /// `core-interface` holds now: the range holds nothing else.
         async fn rewrite_access_range(
             &mut self,
             approval: Option<[u8; 32]>,
@@ -466,7 +496,7 @@ mod hardware {
             if !wifi.is_empty() {
                 self.write_access_item(WIFI_KEY, &wifi).await?;
             }
-            Ok(())
+            self.write_platform_id().await
         }
 
         /// Load the WiFi network set over BLE, as `core_interface::restore_wifi_network`

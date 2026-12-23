@@ -41,6 +41,56 @@ fn esp_dep_version(board_toml: &toml::Value, name: &str) -> String {
     );
 }
 
+/// The flash layout of the chips with a bootloader in [`BOOTLOADERS`].
+const PARTITIONS: &str = "boards/esp/partitions.csv";
+const BOOTLOADERS: &str = "boards/esp/bootloader";
+
+/// The chip's bootloader with rollback. Only the chips that have one can be updated over
+/// Bluetooth: the others keep espflash's bootloader and flash layout.
+fn update_bootloader(mcu: &str) -> Option<String> {
+    let path = format!("{BOOTLOADERS}/{mcu}.bin");
+    std::path::Path::new(&path).exists().then_some(path)
+}
+
+/// Has espflash make an image of `elf`. Exits when it fails.
+fn save_image(mcu: &str, options: &[&str], elf: &str, image: &str) {
+    let status = Command::new("espflash")
+        .args(["save-image", "--chip", mcu])
+        .args(options)
+        .args([elf, image])
+        .status()
+        .expect("Failed to execute espflash — is it installed?");
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
+}
+
+/// The chip's name as people write it: `esp32c3` is an ESP32-C3.
+fn chip_name(mcu: &str) -> String {
+    match mcu.strip_prefix("esp32") {
+        Some("") | None => mcu.to_uppercase(),
+        Some(variant) => format!("ESP32-{}", variant.to_uppercase()),
+    }
+}
+
+/// The room a firmware slot has, from the partition table. Both have to be the same size:
+/// an update goes to whichever isn't running.
+fn slot_size(table: &str) -> Result<u32, String> {
+    let slots = table
+        .lines()
+        .map(|line| line.split(',').map(str::trim).collect::<Vec<_>>())
+        .filter(|fields| fields.len() >= 5 && fields[2].starts_with("ota_"))
+        .map(|fields| {
+            let size = fields[4].trim_start_matches("0x");
+            u32::from_str_radix(size, 16).map_err(|_| format!("bad size {}", fields[4]))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match slots[..] {
+        [a, b] if a == b => Ok(a),
+        _ => Err("needs two firmware slots of the same size".into()),
+    }
+}
+
 #[derive(Deserialize)]
 struct EspBleConfig {
     #[serde(default)]
@@ -485,6 +535,8 @@ impl Builder {
         let target_arch = mcu_to_target_arch(mcu);
 
         let mut cmd = Command::new("cargo");
+        // The dependencies' build scripts have no business with it.
+        cmd.env_remove(crate::firmware_package::SIGNING_KEY_ENV);
 
         if target_arch.starts_with("xtensa") {
             cmd.arg("+esp");
@@ -597,7 +649,11 @@ impl TargetBuilder for Builder {
         let esp_hw = Self::get_esp_config(config);
         let vehicle_platform = &config.target.platform;
 
-        let (platform_id, can_bus_count) = crate::load_platform_meta(vehicle_platform);
+        let crate::PlatformMeta {
+            platform_id,
+            can_bus_count,
+            ..
+        } = crate::load_platform_meta(vehicle_platform);
         let (vehicle_crate_name, vehicle_crate_ident) = crate::load_vehicle_crate_info(vehicle_platform);
 
         // Validate CAN bus count
@@ -1065,7 +1121,8 @@ impl TargetBuilder for Builder {
             .replace("{CAN_LOGGER_SPAWN}", &can_logger_spawn)
             .replace("{LAN_SPAWN}", &lan_spawn)
             .replace("{IDLE_LOOP}", &idle_loop)
-            .replace("{BUILD_KIND_INIT}", &crate::build_kind_init(config));
+            .replace("{BUILD_KIND_INIT}", &(crate::build_kind_init(config)
+                + &crate::firmware_package::firmware_build_init(config, &chip_name(&esp_hw.mcu), update_bootloader(&esp_hw.mcu).is_some())));
 
         let target_arch = mcu_to_target_arch(&esp_hw.mcu);
         let cargo_config = if target_arch.starts_with("xtensa") {
@@ -1184,6 +1241,13 @@ impl TargetBuilder for Builder {
             cmd.arg("--monitor");
         }
 
+        // A debug build is too large for a slot: it gets espflash's layout, without updates.
+        if let Some(bootloader) = update_bootloader(mcu).filter(|_| release) {
+            // The record of the slot to start is erased: the image goes to the first one.
+            cmd.args(["--bootloader", &bootloader, "--partition-table", PARTITIONS]);
+            cmd.args(["--erase-data-parts", "ota"]);
+        }
+
         cmd.arg(&elf_path);
 
         let status = cmd.status().expect("Failed to execute espflash — is it installed?");
@@ -1193,6 +1257,41 @@ impl TargetBuilder for Builder {
 
         if !monitor {
             println!("Flash complete.");
+        }
+    }
+
+    fn package(&self, config: &Config) {
+        let mcu = &Self::get_esp_config(config).mcu;
+        let elf = Self::elf_path(config, true);
+        fs::create_dir_all("dist").expect("Could not create dist");
+
+        // To flash over USB. Not padded to the flash size: that would erase the settings,
+        // which are at its end.
+        let flash_image = format!("dist/{}.bin", crate::firmware_package::release_name(config));
+        let bootloader = update_bootloader(mcu);
+        let mut args = vec!["--merge", "--skip-padding"];
+        if let Some(bootloader) = &bootloader {
+            args.extend(["--bootloader", bootloader, "--partition-table", PARTITIONS]);
+        }
+        save_image(mcu, &args, &elf, &flash_image);
+        println!("Flash image (at 0x0): {flash_image}");
+
+        if bootloader.is_none() {
+            println!("No update package: the {mcu} has no bootloader in {BOOTLOADERS}.");
+            return;
+        }
+        if !crate::firmware_package::can_sign(config) {
+            println!("No update package: there is no release key yet (docs/ota.md).");
+            return;
+        }
+        let table = fs::read_to_string(PARTITIONS).expect("Could not read the partition table");
+        let slot_bytes = slot_size(&table).unwrap_or_else(|e| crate::fail(&format!("{PARTITIONS}: {e}")));
+        let image = ".app_build/update.bin";
+        save_image(mcu, &["--partition-table", PARTITIONS], &elf, image);
+        let image = fs::read(image).expect("Could not read the image espflash wrote");
+        match crate::firmware_package::write_package(config, image, slot_bytes) {
+            Ok(path) => println!("Update package: {path}"),
+            Err(e) => crate::fail(&e),
         }
     }
 
@@ -1213,7 +1312,7 @@ impl TargetBuilder for Builder {
         let mcu = &esp_hw.mcu;
 
         // Read platform meta for PLATFORM_ID
-        let (platform_id, _) = crate::load_platform_meta(&config.target.platform);
+        let platform_id = crate::load_platform_meta(&config.target.platform).platform_id;
 
         // Read any user-defined on-hardware tests from boards/esp/tests/hardware.rs
         let extra_tests = fs::read_to_string("boards/esp/tests/hardware.rs").unwrap_or_default();
@@ -1346,6 +1445,25 @@ impl TargetBuilder for Builder {
     }
 }
 
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn the_slots_take_the_same_image() {
+        let table = std::fs::read_to_string("../boards/esp/partitions.csv").unwrap();
+        assert_eq!(slot_size(&table), Ok(0x1f0000));
+        assert!(slot_size("ota_0, app, ota_0, 0x10000, 0x1f0000").is_err());
+        assert!(slot_size("a, app, ota_0, 0, 0x10\nb, app, ota_1, 0, 0x20").is_err());
+    }
+
+    #[test]
+    fn chips_are_named_as_people_write_them() {
+        assert_eq!(chip_name("esp32"), "ESP32");
+        assert_eq!(chip_name("esp32c3"), "ESP32-C3");
+    }
+}
 
 #[cfg(test)]
 mod lte_tests {

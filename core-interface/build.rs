@@ -3,6 +3,7 @@ use std::io::Result;
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=../contracts/opencar/core/v1/core.proto");
     println!("cargo:rerun-if-changed=../contracts/opencar/core/v1/system.proto");
+    println!("cargo:rerun-if-changed=../contracts/opencar/core/v1/firmware.proto");
     println!("cargo:rerun-if-changed=../contracts/opencar/core/v1/transport.toml");
 
     // `BTreeMap` for proto maps: the default `HashMap` needs std, and this crate is no_std.
@@ -19,6 +20,7 @@ fn main() -> Result<()> {
     generate_broker_settings_constants()?;
     generate_wifi_constants()?;
     generate_sealed_state_constants()?;
+    generate_firmware_update_constants()?;
 
     Ok(())
 }
@@ -612,6 +614,56 @@ fn generate_sealed_state_constants() -> Result<()> {
 
 /// The limits of the WiFi network set over BLE and of a scan (`[wifi]`,
 /// docs/device-network.md in the contracts), for `wifi.rs`.
+fn generate_firmware_update_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let update = transport
+        .get("firmware_update")
+        .expect("transport.toml is missing [firmware_update]; update the contracts submodule");
+    let int = |key: &str| {
+        let v = update
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .unwrap_or_else(|| panic!("transport.toml is missing integer firmware_update.{key}"));
+        assert!(v > 0, "transport.toml firmware_update.{key} out of range");
+        v
+    };
+    let label = update
+        .get("signature_label")
+        .and_then(|v| v.as_str())
+        .expect("transport.toml is missing string firmware_update.signature_label");
+    let (max_manifest, max_data, in_flight, idle_ms) = (
+        int("max_manifest_bytes"),
+        int("max_data_bytes"),
+        int("max_data_in_flight"),
+        int("idle_timeout_seconds") * 1000,
+    );
+    // The boards write whole words of flash.
+    assert!(
+        max_data % 4 == 0,
+        "transport.toml firmware_update.max_data_bytes must be a multiple of 4"
+    );
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("firmware_update.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// Signed before the manifest, with a zero byte between them.\n\
+             pub const FIRMWARE_SIGNATURE_LABEL: &str = {label:?};\n\
+             /// Longest signed manifest, in bytes.\n\
+             pub const FIRMWARE_MAX_MANIFEST_BYTES: usize = {max_manifest};\n\
+             /// Image bytes per data command, exactly, but for the last one.\n\
+             pub const FIRMWARE_MAX_DATA_BYTES: usize = {max_data};\n\
+             /// Data commands the app may have sent without an answer.\n\
+             pub const FIRMWARE_MAX_DATA_IN_FLIGHT: usize = {in_flight};\n\
+             /// An update that got nothing for this long is dropped.\n\
+             pub const FIRMWARE_IDLE_TIMEOUT_MS: u64 = {idle_ms};\n"
+        ),
+    )?;
+    Ok(())
+}
+
 fn generate_wifi_constants() -> Result<()> {
     let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
         .expect("Failed to read contracts/opencar/core/v1/transport.toml");

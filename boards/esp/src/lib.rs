@@ -34,7 +34,7 @@ pub use can::{MCP2515_HW_FILTERS, bus_filter_count};
 mod hardware {
     use super::{ble, can, modem, network, status_leds};
 
-    pub use ble::{PowerCycleReset, ble_lifecycle_task, ble_transport_task};
+    pub use ble::{PowerCycleReset, ble_lifecycle_task, ble_transport_task, start_boot_watchdog};
 
     pub use status_leds::*;
 
@@ -149,6 +149,10 @@ mod hardware {
                 | Some(core_interface::proto::system_command::Action::SetWifiNetwork(_))
                 | Some(core_interface::proto::system_command::Action::ClearWifiNetwork(_))
                 | Some(core_interface::proto::system_command::Action::ScanWifiNetworks(_))
+                | Some(core_interface::proto::system_command::Action::StartFirmwareUpdate(_))
+                | Some(core_interface::proto::system_command::Action::FirmwareData(_))
+                | Some(core_interface::proto::system_command::Action::FinishFirmwareUpdate(_))
+                | Some(core_interface::proto::system_command::Action::CancelFirmwareUpdate(_))
                 | None => {}
             }
         }

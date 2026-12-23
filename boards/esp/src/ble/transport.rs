@@ -49,14 +49,13 @@ mod hardware {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use core_interface::{BLE_RX_CHANNEL, BLE_STATE_TX, BLE_TX_CHANNEL, Transport, proto};
-    use embassy_embedded_hal::adapter::BlockingAsync;
     use embassy_futures::{
         join::join,
         select::{Either, Either3, Either4, Either5, select, select3, select4, select5},
     };
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
     use embassy_sync::signal::Signal;
-    use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash, ReadNorFlash};
+    use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash, ReadNorFlash as _};
     use esp_hal::peripherals;
     use esp_radio::ble;
     use esp_storage::FlashStorage;
@@ -75,6 +74,7 @@ mod hardware {
     use crate::ble::bond_ops::{
         BOND_OPS, BondOp, has_room_for_bond, is_broken_bond_disconnect, phone_device_id,
     };
+    use crate::ble::firmware_slots::{BoardFlash, FirmwareSlots};
     use crate::ble::power_cycle::{PowerCycleReset, count_boot};
     use crate::ble::store::BondStore;
     use core_interface::ble::{
@@ -213,6 +213,17 @@ mod hardware {
         }
     }
 
+    /// The firmware on trial works: it stays, and the settings are now for its car.
+    async fn confirm_firmware(
+        slots: &mut FirmwareSlots,
+        bond_store: &mut BondStore<'_, BoardFlash>,
+    ) {
+        slots.confirm(bond_store.flash());
+        if bond_store.load_platform_id().await != Some(core_interface::platform_id()) {
+            let _ = bond_store.claim_for_platform().await;
+        }
+    }
+
     // ─── Main BLE task ────────────────────────────────────────────────────────────
 
     #[embassy_executor::task]
@@ -230,15 +241,15 @@ mod hardware {
         let flash_raw = FlashStorage::new(flash_peri);
         #[cfg(target_arch = "xtensa")]
         let flash_raw = flash_raw.multicore_auto_park();
-        let mut flash_async = BlockingAsync::new(flash_raw);
-        let capacity = flash_async.capacity();
+        let mut flash = BoardFlash(flash_raw);
+        let capacity = flash.capacity();
         let sector = FlashStorage::SECTOR_SIZE as usize;
         let bond_store_range = (capacity - 2 * sector) as u32..capacity as u32;
         let approval_range = (capacity - 4 * sector) as u32..(capacity - 2 * sector) as u32;
         let short_boots_range = (capacity - 6 * sector) as u32..(capacity - 4 * sector) as u32;
         let broker_range = (capacity - 10 * sector) as u32..(capacity - 6 * sector) as u32;
         let mut bond_store = BondStore::new(
-            &mut flash_async,
+            &mut flash,
             bond_store_range,
             approval_range,
             short_boots_range,
@@ -246,9 +257,20 @@ mod hardware {
         );
 
         let mut short_boot = ShortBoot::count(&mut bond_store, power_cycle_reset).await;
+        let mut slots = FirmwareSlots::read(bond_store.flash());
 
         // Before the BLE stack starts, so no command can race the restore.
-        let approval = bond_store.load_can_rw_approval().await;
+        let platform = bond_store.load_platform_id().await;
+        let other_car = platform.is_some_and(|id| id != core_interface::platform_id());
+        if other_car {
+            // Left in flash until this firmware is confirmed (`claim_for_platform`): the
+            // previous one still needs them if it comes back.
+            log::warn!("Settings: made for another car, its approval and validations are dropped");
+        }
+        let approval = match other_car {
+            true => None,
+            false => bond_store.load_can_rw_approval().await,
+        };
         log::info!(
             "CAN approval store: read-write mode {}",
             if approval.is_some() {
@@ -258,7 +280,10 @@ mod hardware {
             }
         );
         core_interface::restore_can_read_write_approval(approval);
-        let validations = bond_store.load_phone_validations().await;
+        let validations = match other_car {
+            true => heapless::Vec::new(),
+            false => bond_store.load_phone_validations().await,
+        };
         if core_interface::restore_phone_validations(&validations) {
             log::info!("Phone validations: restored from flash");
         }
@@ -299,6 +324,10 @@ mod hardware {
         match core_interface::device_identity() {
             Some(identity) => log::info!("Device identity: key ID {}", identity.key_id),
             None => log::error!("Device identity: none, the secure channel is off"),
+        }
+
+        if platform != Some(core_interface::platform_id()) && !slots.is_on_trial() {
+            let _ = bond_store.claim_for_platform().await;
         }
 
         let controller: ExternalController<_, 20> = ExternalController::new(connector);
@@ -364,6 +393,15 @@ mod hardware {
                     if short_boot.is_due() {
                         short_boot.clear(&mut bond_store).await;
                     }
+                    if slots.is_confirm_due() {
+                        confirm_firmware(&mut slots, &mut bond_store).await;
+                    }
+                    // What the phone sent before it left. It can go on from there.
+                    slots.run_pending(bond_store.flash()).await;
+                    while let Some(op) = core_interface::try_next_firmware_op() {
+                        slots.accept(op);
+                        slots.run_pending(bond_store.flash()).await;
+                    }
                     if let Some(approval) =
                         core_interface::try_take_can_read_write_approval_to_store()
                     {
@@ -419,6 +457,7 @@ mod hardware {
                                     &stack,
                                     &mut bond_store,
                                     &mut short_boot,
+                                    &mut slots,
                                     pairing_open_at_connect,
                                     &tx_subscribed,
                                 ),
@@ -730,12 +769,13 @@ mod hardware {
 
     // ─── GATT event loop ──────────────────────────────────────────────────────────
 
-    async fn gatt_event_task<C, P, S>(
+    async fn gatt_event_task<C, P>(
         server: &OpenCarGattServer<'_>,
         conn: &GattConnection<'_, '_, P>,
         stack: &Stack<'_, C, P>,
-        bond_store: &mut BondStore<'_, S>,
+        bond_store: &mut BondStore<'_, BoardFlash>,
         short_boot: &mut ShortBoot,
+        slots: &mut FirmwareSlots,
         pairing_open_at_connect: bool,
         tx_subscribed: &Signal<CriticalSectionRawMutex, ()>,
     ) where
@@ -746,7 +786,6 @@ mod hardware {
             + ControllerCmdSync<LeRemoveDeviceFromResolvingList>
             + ControllerCmdSync<LeSetAddrResolutionEnable>,
         P: PacketPool,
-        S: NorFlash + MultiwriteNorFlash,
     {
         let rx_handle = server.link.rx.handle;
         let tx_cccd_handle = server.link.tx.cccd_handle;
@@ -832,7 +871,12 @@ mod hardware {
             let event = match select4(
                 conn.next(),
                 BOND_OPS.receive(),
-                select(encryption_poll, wait_until(short_boot.clear_at)),
+                select4(
+                    encryption_poll,
+                    wait_until(short_boot.clear_at),
+                    wait_until(slots.confirm_at()),
+                    core_interface::next_firmware_op(),
+                ),
                 select5(
                     core_interface::can_read_write_approval_to_store(),
                     core_interface::phone_validations_to_store(),
@@ -844,10 +888,19 @@ mod hardware {
             .await
             {
                 Either4::First(event) => event,
-                Either4::Third(Either::First(())) => continue,
+                Either4::Third(Either4::First(())) => continue,
                 // A phone often connects before the boot passes the threshold.
-                Either4::Third(Either::Second(())) => {
+                Either4::Third(Either4::Second(())) => {
                     short_boot.clear(bond_store).await;
+                    continue;
+                }
+                Either4::Third(Either4::Third(())) => {
+                    confirm_firmware(slots, bond_store).await;
+                    continue;
+                }
+                Either4::Third(Either4::Fourth(op)) => {
+                    slots.accept(op);
+                    slots.run_pending(bond_store.flash()).await;
                     continue;
                 }
                 // Approvals, validations, client keys, broker settings and the WiFi
