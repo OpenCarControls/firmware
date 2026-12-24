@@ -4,8 +4,8 @@
 //! `docs/commands.md`.
 //!
 //! Every command needs the device not to be read-only and the car to have been heard from
-//! recently. Battery preconditioning adds its own requirements; the other commands aren't
-//! implemented yet (firmware#37 to #41), and each one's PR adds the requirements it has, here,
+//! recently. Battery preconditioning and the charge limits add their own requirements; the
+//! other commands aren't implemented yet (firmware#37 to #41), and each one's PR adds the requirements it has, here,
 //! with its minimum interval between two runs (`CommandRequirements::min_interval`).
 
 use alloc::vec::Vec;
@@ -17,7 +17,9 @@ use embassy_time::Duration;
 
 use crate::CAR_STATE;
 use crate::EgmpCarState;
-use crate::proto::{self, advanced_state::Gear, basic_command::Action};
+use crate::proto::{
+    self, advanced_state::Gear, basic_command::Action, charge_limit_command::ChargerType,
+};
 
 /// When a CAN frame that matched the vehicle filters last arrived (touched by `can_rx_task`).
 /// Any matching frame counts, not only the ones that feed the fact a command needs; this is
@@ -37,7 +39,7 @@ pub const MAX_STATE_AGE: Duration = Duration::from_secs(10);
 /// Requirements of a basic command, evaluated against `state`. A command's own requirements
 /// (the car is not driving, the doors are not already locked, ...) are added in the PR that
 /// implements it, from `state`.
-pub fn basic_requirements(action: &Action, _state: &EgmpCarState) -> CommandRequirements {
+pub fn basic_requirements(action: &Action, state: &EgmpCarState) -> CommandRequirements {
     let base = CommandRequirements::new(MAX_STATE_AGE);
     match action {
         Action::DoorLockCommand(_)
@@ -45,6 +47,26 @@ pub fn basic_requirements(action: &Action, _state: &EgmpCarState) -> CommandRequ
         | Action::FlashLightsCommand(_)
         | Action::ClimateControlCommand(_)
         | Action::WindowCommand(_) => base,
+        // No minimum interval: AC and DC are often set one after the other, and a limit
+        // can't be changed again while the car is still applying it (`charge_limits.rs`).
+        Action::ChargeLimitCommand(command) => {
+            const UNKNOWN: &str = "command rejected: the car's charge limit is not known yet";
+            const INVALID: &str =
+                "command rejected: the charge limit must be 50 to 100 % in steps of 10";
+            let current = match command.charger_type() {
+                ChargerType::Dc => state.dc_charge_limit_percent,
+                ChargerType::Ac | ChargerType::Unspecified => state.ac_charge_limit_percent,
+            };
+            base.require(Requirement::new(
+                Some(crate::charge_limits::is_valid_percent(
+                    command.limit_percent,
+                )),
+                INVALID,
+                INVALID,
+            ))
+            // The car's report is what confirms the change.
+            .require(Requirement::new(current.map(|_| true), UNKNOWN, UNKNOWN))
+        }
     }
 }
 
@@ -123,6 +145,7 @@ pub mod command_id {
     pub const FLASH_LIGHTS: u32 = 3;
     pub const CLIMATE_CONTROL: u32 = 4;
     pub const WINDOW: u32 = 5;
+    pub const CHARGE_LIMIT: u32 = 6;
     pub const BATTERY_PRECONDITIONING: u32 = 1;
 }
 
@@ -135,6 +158,7 @@ pub fn basic_command_id(action: &Action) -> u32 {
         Action::FlashLightsCommand(_) => FLASH_LIGHTS,
         Action::ClimateControlCommand(_) => CLIMATE_CONTROL,
         Action::WindowCommand(_) => WINDOW,
+        Action::ChargeLimitCommand(_) => CHARGE_LIMIT,
     }
 }
 
@@ -145,6 +169,14 @@ pub fn advanced_command_id(action: &proto::advanced_command::Action) -> u32 {
             command_id::BATTERY_PRECONDITIONING
         }
     }
+}
+
+/// A request to set one of the charge limits.
+fn charge_limit(charger: ChargerType, limit_percent: u32) -> Action {
+    Action::ChargeLimitCommand(proto::ChargeLimitCommand {
+        charger_type: charger as i32,
+        limit_percent,
+    })
 }
 
 /// Each basic command with the requests the app can make of it. A command is available when
@@ -177,6 +209,12 @@ fn basic_variants() -> Vec<(u32, Vec<Action>)> {
         (
             WINDOW,
             alloc::vec![Action::WindowCommand(proto::WindowCommand::default())]
+        ),
+        (
+            CHARGE_LIMIT,
+            [ChargerType::Ac, ChargerType::Dc]
+                .map(|charger| charge_limit(charger, 80))
+                .into()
         ),
     ]
 }
@@ -320,10 +358,13 @@ mod tests {
     // ── Requirements ──
 
     #[test]
-    fn every_basic_command_needs_only_the_gate_for_now() {
+    fn the_commands_not_implemented_yet_need_only_the_gate() {
         // Per-command requirements arrive with each command (firmware#37 to #41).
         let state = EgmpCarState::new();
         for action in every_basic_action() {
+            if matches!(action, Action::ChargeLimitCommand(_)) {
+                continue;
+            }
             assert_eq!(
                 basic_requirements(&action, &state).check(&open_gate()),
                 Ok(())
@@ -344,6 +385,30 @@ mod tests {
         assert_eq!(
             advanced_requirements(&precondition(true), &state, false).min_interval,
             PRECONDITIONING_MIN_INTERVAL
+        );
+    }
+
+    #[test]
+    fn a_charge_limit_needs_a_step_the_car_offers_and_a_known_limit() {
+        let known = EgmpCarState {
+            ac_charge_limit_percent: Some(90),
+            ..EgmpCarState::new()
+        };
+        let check = |action: Action| {
+            basic_requirements(&action, &known)
+                .check(&open_gate())
+                .map_err(|r| r.message())
+        };
+        assert_eq!(check(charge_limit(ChargerType::Ac, 50)), Ok(()));
+        for percent in [0, 40, 85, 110, 228, u32::MAX] {
+            assert_eq!(
+                check(charge_limit(ChargerType::Ac, percent)).unwrap_err(),
+                "command rejected: the charge limit must be 50 to 100 % in steps of 10"
+            );
+        }
+        assert_eq!(
+            check(charge_limit(ChargerType::Dc, 80)).unwrap_err(),
+            "command rejected: the car's charge limit is not known yet"
         );
     }
 
@@ -526,7 +591,7 @@ mod tests {
             advanced_unavailable_reasons: reasons(advanced_availability(&state, false, &stale())),
             ..Default::default()
         };
-        assert_eq!(availability.basic_unavailable_reasons.len(), 5);
+        assert_eq!(availability.basic_unavailable_reasons.len(), 6);
         assert_eq!(availability.advanced_unavailable_reasons.len(), 1);
         // The states themselves take 4 bytes per command: leave them plenty of room.
         let msg = core_interface::command_availability_state_update(u64::MAX, availability);
@@ -614,11 +679,17 @@ mod tests {
         }
     }
 
+    async fn process(bytes: &[u8]) -> Result<(), CommandError> {
+        crate::process_basic_command(bytes, None, (Transport::Ble, 0))
+            .await
+            .map(|_| ())
+    }
+
     #[test]
     fn handler_rejects_before_not_implemented_while_read_only() {
         boot();
         let bytes = encode(flash_lights());
-        let message = error_message(block_on(crate::process_basic_command(&bytes)));
+        let message = error_message(block_on(process(&bytes)));
         assert_eq!(
             message,
             "command rejected: the device is read-only: the car platform is not recognised yet"
@@ -629,7 +700,7 @@ mod tests {
     fn handler_reaches_not_implemented_when_the_gate_is_open() {
         open_the_gate();
         let bytes = encode(flash_lights());
-        let message = error_message(block_on(crate::process_basic_command(&bytes)));
+        let message = error_message(block_on(process(&bytes)));
         assert_eq!(message, "Not implemented");
         boot();
     }
@@ -639,8 +710,68 @@ mod tests {
         open_the_gate();
         CAR_ACTIVITY.reset();
         let bytes = encode(flash_lights());
-        let message = error_message(block_on(crate::process_basic_command(&bytes)));
+        let message = error_message(block_on(process(&bytes)));
         assert_eq!(message, Rejection::NoCarData.message());
+        boot();
+    }
+
+    #[test]
+    fn a_charge_limit_goes_out_as_command_frames_and_is_answered_when_the_car_reports_it() {
+        use core_interface::{CanFrame, CommandAuthorization, standard_id};
+        open_the_gate();
+        crate::charge_limits::reset_charge_limits_for_tests();
+        let tx = core_interface::can_tx_channel(0).unwrap();
+        while tx.try_receive().is_ok() {}
+        // CHARGE_LIMITS from log_30: AC 50 %, DC 100 %.
+        let report = || {
+            block_on(crate::can::handle_can_frame(CanFrame {
+                bus_id: 0,
+                id: standard_id(337),
+                data: [0xB9, 0xA3, 0x36, 0x64, 0xC8, 0x00, 0x28, 0x09],
+                dlc: 8,
+            }))
+        };
+        report();
+        let send = |charger, percent, authorized: bool| {
+            let bytes = encode(charge_limit(charger, percent));
+            let authorization =
+                authorized.then(|| CommandAuthorization::for_tests(b"ble:\x01\x02\x03"));
+            block_on(crate::process_basic_command(
+                &bytes,
+                authorization,
+                (Transport::Ble, 5),
+            ))
+        };
+        let refused = send(ChargerType::Ac, 80, false).map(|_| ());
+        assert_eq!(
+            error_message(refused),
+            "command rejected: no validated phone sent it"
+        );
+        assert_eq!(
+            send(ChargerType::Ac, 50, true),
+            Ok(crate::Progress::Done),
+            "already the car's limit"
+        );
+        report();
+        assert!(tx.try_receive().is_err(), "nothing was sent so far");
+
+        assert_eq!(
+            send(ChargerType::Ac, 80, true),
+            Ok(crate::Progress::Started)
+        );
+        report();
+        let frame = tx.try_receive().expect("the first frame");
+        assert!(frame.is_command());
+        assert_eq!(frame.frame().id, standard_id(0x4C5));
+        assert_eq!(
+            frame.frame().data,
+            [0xFF, 0xFF, 0x3F, 0xFF, 0xA0, 0xFF, 0xFF, 0xFF]
+        );
+        assert!(
+            crate::charge_limits::OUTCOMES.try_receive().is_err(),
+            "not answered before the car reports it"
+        );
+        crate::charge_limits::reset_charge_limits_for_tests();
         boot();
     }
 
@@ -651,7 +782,7 @@ mod tests {
         block_on(respond_to_command(
             Transport::Ble,
             9,
-            block_on(crate::process_basic_command(&bytes)),
+            block_on(process(&bytes)),
         ));
         let (_, response) = CMD_RESP_CHANNEL.try_receive().expect("a response");
         assert_eq!(response.message_id, 9);
@@ -700,6 +831,7 @@ mod tests {
             basic(Action::WindowCommand(proto::WindowCommand::default())),
             WINDOW
         );
+        assert_eq!(basic(charge_limit(ChargerType::Ac, 80)), CHARGE_LIMIT);
         let advanced = proto::AdvancedCommand {
             action: Some(
                 proto::advanced_command::Action::BatteryPreconditioningCommand(
@@ -717,12 +849,16 @@ mod tests {
             .iter()
             .map(|(id, _)| *id)
             .collect();
-        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
     fn everything_is_available_while_the_gate_is_open() {
-        let list = basic_availability(&EgmpCarState::new(), &open_gate());
+        let state = EgmpCarState {
+            dc_charge_limit_percent: Some(100),
+            ..EgmpCarState::new()
+        };
+        let list = basic_availability(&state, &open_gate());
         assert!(list.iter().all(|(_, a)| *a == Availability::Available));
         assert_eq!(
             advanced_availability(&ready_and_cold(), false, &open_gate()),

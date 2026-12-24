@@ -587,6 +587,7 @@ pub async fn handle_can_frame(frame: CanFrame) {
     crate::platform::track_platform(id, &frame.data[..frame.dlc as usize]);
     crate::identity::track_identity(id, &frame.data[..frame.dlc as usize]);
     crate::preconditioning::track_preconditioning(id, &frame.data[..frame.dlc as usize]);
+    crate::charge_limits::track_charge_limits();
     crate::cluster_code::track_cluster_code(id, &frame.data[..frame.dlc as usize]);
 
     if let Ok(message) = m_can::Messages::from_can_message(id, &frame.data[..frame.dlc as usize]) {
@@ -689,8 +690,10 @@ pub async fn handle_can_frame(frame: CanFrame) {
                 }
             }
             m_can::Messages::ChargeLimits(m) => {
-                state.ac_charge_limit_percent = Some(m.ac_charge_limit() as u32);
-                state.dc_charge_limit_percent = Some(m.dc_charge_limit() as u32);
+                let (ac, dc) = (m.ac_charge_limit() as u32, m.dc_charge_limit() as u32);
+                crate::charge_limits::on_limits(ac, dc);
+                state.ac_charge_limit_percent = Some(ac);
+                state.dc_charge_limit_percent = Some(dc);
             }
             m_can::Messages::Datc06200ms(m) => {
                 // Not_Available with the car off: keep the last known state.
