@@ -177,6 +177,9 @@ mod hardware {
         approval_range: Range<u32>,
         short_boots_range: Range<u32>,
         broker_range: Range<u32>,
+        /// Set while the approval and the validations in flash are another car's, to keep
+        /// for its firmware: the platform they are for. See [`Self::keep_other_car`].
+        kept_for: Option<u32>,
     }
 
     impl<'a, S: NorFlash + MultiwriteNorFlash> BondStore<'a, S> {
@@ -193,7 +196,15 @@ mod hardware {
                 approval_range,
                 short_boots_range,
                 broker_range,
+                kept_for: None,
             }
+        }
+
+        /// Leaves the approval and the validations in flash as they are, for the firmware
+        /// of `platform_id` to find if it comes back. Those set meanwhile are only written
+        /// by [`Self::claim_for_platform`].
+        pub(in crate::ble) fn keep_other_car(&mut self, platform_id: u32) {
+            self.kept_for = Some(platform_id);
         }
 
         /// The flash itself, for the firmware slots.
@@ -212,6 +223,7 @@ mod hardware {
         /// what belonged to it (the approval and the validations) except what this firmware
         /// has already set for the new one. Called once everything in the range is restored.
         pub(in crate::ble) async fn claim_for_platform(&mut self) -> Result<(), ()> {
+            self.kept_for = None;
             self.store_can_rw_approval(core_interface::approved_car())
                 .await?;
             self.store_phone_validations(&core_interface::encode_phone_validations())
@@ -220,7 +232,8 @@ mod hardware {
         }
 
         async fn write_platform_id(&mut self) -> Result<(), ()> {
-            self.write_access_item(PLATFORM_KEY, &core_interface::platform_id().to_le_bytes())
+            let id = self.kept_for.unwrap_or_else(core_interface::platform_id);
+            self.write_access_item(PLATFORM_KEY, &id.to_le_bytes())
                 .await
         }
 
@@ -361,6 +374,9 @@ mod hardware {
             &mut self,
             approval: Option<[u8; 32]>,
         ) -> Result<(), ()> {
+            if self.kept_for.is_some() {
+                return Ok(());
+            }
             if self.write_can_rw_approval(approval).await.is_ok() {
                 return Ok(());
             }
@@ -376,6 +392,9 @@ mod hardware {
             &mut self,
             validations: &[u8],
         ) -> Result<(), ()> {
+            if self.kept_for.is_some() {
+                return Ok(());
+            }
             if self.write_phone_validations(validations).await.is_ok() {
                 return Ok(());
             }
@@ -392,9 +411,7 @@ mod hardware {
                 return Ok(());
             }
             log::warn!("Client keys store: write failed, erasing its range and retrying");
-            let approval = self.load_can_rw_approval().await;
-            self.rewrite_access_range(approval, &core_interface::encode_phone_validations())
-                .await
+            self.rewrite_other_items().await
         }
 
         /// Persist the device identity (`core_interface::restore_device_identity` returns
@@ -408,9 +425,7 @@ mod hardware {
                 return Ok(());
             }
             log::warn!("Device identity store: write failed, erasing its range and retrying");
-            let approval = self.load_can_rw_approval().await;
-            self.rewrite_access_range(approval, &core_interface::encode_phone_validations())
-                .await
+            self.rewrite_other_items().await
         }
 
         /// Load the device identity, as `core_interface::restore_device_identity` takes it.
@@ -462,7 +477,19 @@ mod hardware {
             })
         }
 
-        /// Erases the access range, then writes the approval, the validations, the running
+        /// [`Self::rewrite_access_range`] for an item that is neither the approval nor the
+        /// validations: these stay as they are.
+        async fn rewrite_other_items(&mut self) -> Result<(), ()> {
+            let approval = self.load_can_rw_approval().await;
+            if self.kept_for.is_some() {
+                let validations = self.load_phone_validations().await;
+                return self.rewrite_access_range(approval, &validations).await;
+            }
+            self.rewrite_access_range(approval, &core_interface::encode_phone_validations())
+                .await
+        }
+
+        /// Erases the access range, then writes the approval, the validations, their
         /// platform, and the device identity, client keys and WiFi network
         /// `core-interface` holds now: the range holds nothing else.
         async fn rewrite_access_range(
@@ -515,9 +542,7 @@ mod hardware {
                 return Ok(());
             }
             log::warn!("WiFi network store: write failed, erasing its range and retrying");
-            let approval = self.load_can_rw_approval().await;
-            self.rewrite_access_range(approval, &core_interface::encode_phone_validations())
-                .await
+            self.rewrite_other_items().await
         }
 
         /// Load the validated phones, as `core_interface::restore_phone_validations`

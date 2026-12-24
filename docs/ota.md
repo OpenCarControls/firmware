@@ -26,14 +26,14 @@ The vehicle crate reports it about once a second with `core_interface::report_ca
 A new vehicle crate has to report it: until it does, it counts as hearing no car, which allows updates.
 
 ## Rollback
-The first boot of a new firmware is a trial. It is confirmed after 20 s of running (`TRIAL_S`), which marks the slot valid. Any reset before that makes the bootloader go back to the previous slot: a panic, a power cut, or the boot watchdog.
+The first boot of a new firmware is a trial. It is confirmed after 20 s of running (`TRIAL_S`), which marks the slot valid. Any reset before that makes the bootloader go back to the previous slot: a panic, a power cut, or the boot watchdog. If the confirmation can't be written to flash, it is tried again every 5 s until the boot watchdog resets the device.
 
 The **boot watchdog** (the RTC watchdog, 60 s) is started first thing in `main` and stopped once the BLE task has read the slots, or at the confirmation for a firmware on trial. A firmware that hangs while starting then rolls back too, instead of needing a cable. The bootloader has its own watchdog for an image that doesn't even reach `main`, and refuses one that isn't valid.
 
 `FirmwareState.rolled_back` is set while the selected slot isn't the running one. It stays until the next update.
 
 ## Moving to another car
-The vehicle platform is compiled in, so moving a device means installing another platform's firmware. The settings range holds the platform it was written for. On another platform's first boot the device doesn't load the CAN read-write approval and the validations, but leaves them in flash until the firmware is confirmed, so a rollback finds the old car's still there. The confirmation then replaces them with what the user set for the new car meanwhile, if anything, and records the new platform. Bonds, identity, client keys, Wi-Fi and broker settings are kept.
+The vehicle platform is compiled in, so moving a device means installing another platform's firmware. The settings range holds the platform it was written for. On another platform's first boot the device doesn't load the CAN read-write approval and the validations, but leaves them in flash until the firmware is confirmed, so a rollback finds the old car's still there. An approval or a validation made during the trial is only held in memory (`BondStore::keep_other_car`). The confirmation then replaces them with what the user set for the new car meanwhile, if anything, and records the new platform. Bonds, identity, client keys, Wi-Fi and broker settings are kept.
 
 ## Keys
 A build only accepts packages signed with a key it carries:

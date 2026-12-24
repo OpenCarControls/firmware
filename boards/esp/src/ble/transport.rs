@@ -218,7 +218,10 @@ mod hardware {
         slots: &mut FirmwareSlots,
         bond_store: &mut BondStore<'_, BoardFlash>,
     ) {
-        slots.confirm(bond_store.flash());
+        if !slots.confirm(bond_store.flash()) {
+            // It may still go back, to a firmware that needs the old car's settings.
+            return;
+        }
         if bond_store.load_platform_id().await != Some(core_interface::platform_id()) {
             let _ = bond_store.claim_for_platform().await;
         }
@@ -261,13 +264,14 @@ mod hardware {
 
         // Before the BLE stack starts, so no command can race the restore.
         let platform = bond_store.load_platform_id().await;
-        let other_car = platform.is_some_and(|id| id != core_interface::platform_id());
-        if other_car {
+        let other_car = platform.filter(|&id| id != core_interface::platform_id());
+        if let Some(id) = other_car {
             // Left in flash until this firmware is confirmed (`claim_for_platform`): the
             // previous one still needs them if it comes back.
+            bond_store.keep_other_car(id);
             log::warn!("Settings: made for another car, its approval and validations are dropped");
         }
-        let approval = match other_car {
+        let approval = match other_car.is_some() {
             true => None,
             false => bond_store.load_can_rw_approval().await,
         };
@@ -280,7 +284,7 @@ mod hardware {
             }
         );
         core_interface::restore_can_read_write_approval(approval);
-        let validations = match other_car {
+        let validations = match other_car.is_some() {
             true => heapless::Vec::new(),
             false => bond_store.load_phone_validations().await,
         };

@@ -17,7 +17,7 @@ use core::ops::Range;
 use core_interface::{FirmwareOp, FirmwareOpError, ImageHasher};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant};
 use embedded_storage::nor_flash as blocking;
 use embedded_storage_async::nor_flash::{ErrorType, MultiwriteNorFlash, NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::ota::{Ota, OtaImageState};
@@ -36,6 +36,9 @@ const TRIAL_S: u64 = 20;
 
 /// The boot watchdog's timeout: well over what a boot takes, and over [`TRIAL_S`].
 const BOOT_WATCHDOG_S: u64 = 60;
+
+/// How long after a confirmation that couldn't be written it is tried again.
+const CONFIRM_RETRY_S: u64 = 5;
 
 const SECTOR: u32 = FlashStorage::SECTOR_SIZE;
 
@@ -247,21 +250,25 @@ impl FirmwareSlots {
         self.confirm_at.is_some_and(|at| Instant::now() >= at)
     }
 
-    /// The running firmware works: the bootloader keeps it. If that can't be written, the
-    /// boot watchdog goes back to the previous one.
-    pub fn confirm(&mut self, flash: &mut BoardFlash) {
-        if self.confirm_at.take().is_none() {
-            return;
-        }
+    /// The running firmware works: the bootloader keeps it. Returns whether that is
+    /// recorded. If it can't be written, the firmware stays on trial and this is due again
+    /// shortly, until the boot watchdog goes back to the previous one.
+    pub fn confirm(&mut self, flash: &mut BoardFlash) -> bool {
         match with_ota(&mut flash.0, |ota| {
             ota.set_current_ota_state(OtaImageState::Valid)
         }) {
             Ok(()) => {
+                self.confirm_at = None;
                 stop_boot_watchdog();
                 core_interface::firmware_confirmed();
                 log::info!("Firmware: confirmed");
+                true
             }
-            Err(e) => log::error!("Firmware: couldn't be confirmed: {:?}", e),
+            Err(e) => {
+                self.confirm_at = Some(Instant::now() + Duration::from_secs(CONFIRM_RETRY_S));
+                log::error!("Firmware: couldn't be confirmed: {:?}", e);
+                false
+            }
         }
     }
 
