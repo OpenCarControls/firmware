@@ -338,8 +338,11 @@ fn a_session_gets_the_reasons_of_the_basic_commands_only_for_a_validated_phone()
     report_command_availability_at(CommandKind::Basic, &entries, now());
     report_command_availability_at(CommandKind::Advanced, &entries, now());
 
-    let owner = system_states(&connect(OWNER_STATIC).receive_all());
-    let availability = owner[0].command_availability.as_ref().unwrap();
+    let owner = connect(OWNER_STATIC);
+    let systems = system_states(&owner.receive_all());
+    // A single-client build has one slot.
+    lan_close(owner.conn);
+    let availability = systems[0].command_availability.as_ref().unwrap();
     assert_eq!(
         availability.basic_unavailable_reasons[&1],
         "The car is driving."
