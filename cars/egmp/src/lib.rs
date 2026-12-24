@@ -78,13 +78,12 @@ pub struct EgmpCarState {
     pub driver_seat_climate: Option<proto::basic_state::SeatClimate>,
     pub passenger_seat_climate: Option<proto::basic_state::SeatClimate>,
     pub distance_unit: Option<proto::basic_state::DistanceUnit>,
-    // Not published yet: they don't fit one BLE message until state updates can be
-    // fragmented (see docs/ble.md).
     pub auxiliary_battery_voltage: Option<f32>,
     pub front_left_tire_pressure_kpa: Option<f32>,
     pub front_right_tire_pressure_kpa: Option<f32>,
     pub rear_left_tire_pressure_kpa: Option<f32>,
     pub rear_right_tire_pressure_kpa: Option<f32>,
+    pub tire_pressure_unit: Option<proto::basic_state::TirePressureUnit>,
 
     pub battery_voltage: Option<u32>,
     pub instantaneous_power_watt: Option<i32>,
@@ -152,6 +151,7 @@ impl EgmpCarState {
             front_right_tire_pressure_kpa: None,
             rear_left_tire_pressure_kpa: None,
             rear_right_tire_pressure_kpa: None,
+            tire_pressure_unit: None,
             battery_voltage: None,
             instantaneous_power_watt: None,
             battery_minimum_temperature: None,
@@ -210,6 +210,7 @@ impl EgmpCarState {
             front_right_tire_pressure_kpa: Some(241.0),
             rear_left_tire_pressure_kpa: Some(241.0),
             rear_right_tire_pressure_kpa: Some(241.0),
+            tire_pressure_unit: Some(proto::basic_state::TirePressureUnit::Kpa),
 
             battery_voltage: Some(400),
             instantaneous_power_watt: Some(0),
@@ -277,6 +278,12 @@ pub fn encode_state(state: &EgmpCarState) -> VehicleStatePayload {
         driver_seat_climate: state.driver_seat_climate.map(|s| s as i32),
         passenger_seat_climate: state.passenger_seat_climate.map(|s| s as i32),
         distance_unit: state.distance_unit.map(|u| u as i32),
+        auxiliary_battery_voltage: state.auxiliary_battery_voltage,
+        front_left_tire_pressure_kpa: state.front_left_tire_pressure_kpa,
+        front_right_tire_pressure_kpa: state.front_right_tire_pressure_kpa,
+        rear_left_tire_pressure_kpa: state.rear_left_tire_pressure_kpa,
+        rear_right_tire_pressure_kpa: state.rear_right_tire_pressure_kpa,
+        tire_pressure_unit: state.tire_pressure_unit.map(|u| u as i32),
     };
     let advanced = proto::AdvancedState {
         battery_voltage: state.battery_voltage,
@@ -558,6 +565,8 @@ mod tests {
         assert_eq!(basic.speed, Some(0));
         assert_eq!(basic.battery_soc, Some(100));
         assert_eq!(basic.are_doors_locked, Some(false));
+        assert_eq!(basic.auxiliary_battery_voltage, Some(12.6));
+        assert_eq!(basic.front_left_tire_pressure_kpa, Some(241.0));
 
         assert_eq!(advanced.battery_voltage, Some(400));
         assert_eq!(
@@ -619,6 +628,7 @@ mod tests {
             front_right_tire_pressure_kpa: Some(f32::MIN),
             rear_left_tire_pressure_kpa: Some(f32::MIN),
             rear_right_tire_pressure_kpa: Some(f32::MIN),
+            tire_pressure_unit: Some(proto::basic_state::TirePressureUnit::Bar),
             battery_voltage: Some(u32::MAX),
             instantaneous_power_watt: Some(i32::MIN),
             battery_minimum_temperature: Some(f32::MIN),
