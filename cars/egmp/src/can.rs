@@ -527,25 +527,33 @@ fn regen_level(raw: m_can::RegenStatusRegenLevel) -> Option<u32> {
 
 const KPA_PER_PSI: f32 = 6.894_757;
 
-/// Last tire pressure unit, which comes in a separate message from the pressures.
-static TIRE_UNIT: embassy_sync::blocking_mutex::Mutex<
-    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    core::cell::Cell<Option<m_can::TirePressureUnitTirePressureUnit>>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+/// Maps the tire pressure unit set for the cluster. `None` for values never seen on a car.
+fn tire_pressure_unit(
+    raw: m_can::TirePressureUnitTirePressureUnit,
+) -> Option<crate::proto::basic_state::TirePressureUnit> {
+    use crate::proto::basic_state::TirePressureUnit;
+    use m_can::TirePressureUnitTirePressureUnit as Raw;
+    match raw {
+        Raw::Psi => Some(TirePressureUnit::Psi),
+        Raw::Kpa => Some(TirePressureUnit::Kpa),
+        Raw::Bar => Some(TirePressureUnit::Bar),
+        Raw::_Other(_) => None,
+    }
+}
 
 /// Maps a `Tire_Pressure_*` raw value, in the unit set for the cluster: whole psi, kPa / 5 or
 /// bar x 10. `None` for Not_Available (255), sent until the tire sensors report a minute or two
 /// into a drive, and until the unit is known, so the last known pressure is kept.
 fn tire_pressure_kpa(
     raw: u8,
-    unit: Option<m_can::TirePressureUnitTirePressureUnit>,
+    unit: Option<crate::proto::basic_state::TirePressureUnit>,
 ) -> Option<f32> {
-    use m_can::TirePressureUnitTirePressureUnit as Unit;
+    use crate::proto::basic_state::TirePressureUnit as Unit;
     let kpa_per_step = match unit? {
         Unit::Psi => KPA_PER_PSI,
         Unit::Kpa => 5.0,
         Unit::Bar => 10.0,
-        Unit::_Other(_) => return None,
+        Unit::Unspecified => return None,
     };
     match raw {
         255 => None,
@@ -812,11 +820,13 @@ pub async fn handle_can_frame(frame: CanFrame) {
                 }
             }
             m_can::Messages::TirePressureUnit(m) => {
-                TIRE_UNIT.lock(|cell| cell.set(Some(m.tire_pressure_unit())));
+                state.tire_pressure_unit = tire_pressure_unit(m.tire_pressure_unit());
             }
             m_can::Messages::TirePressures(m) => {
-                // Front right and rear right are assumed from the usual order (see the DBC).
-                let unit = TIRE_UNIT.lock(|cell| cell.get());
+                // UNCONFIRMED: front right and rear right are assumed from the usual order, as they
+                // were never set apart from each other (see the DBC). Front left and rear left were
+                // checked against the cluster.
+                let unit = state.tire_pressure_unit;
                 state.front_left_tire_pressure_kpa =
                     tire_pressure_kpa(m.tire_pressure_fl_raw(), unit)
                         .or(state.front_left_tire_pressure_kpa);
@@ -1414,6 +1424,7 @@ mod tests {
     /// log_40: the cluster's unit switched to kPa, bar and back to psi.
     #[test]
     fn tire_pressures() {
+        use crate::proto::basic_state::TirePressureUnit;
         let state = || embassy_futures::block_on(CAR_STATE.lock()).clone();
         const PSI: [u8; 8] = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         feed(930, PSI);
@@ -1448,13 +1459,16 @@ mod tests {
             [0x15, 0xBB, 0xC6, 0x00, 0x30, 0x2E, 0x30, 0x2E],
         );
         assert_eq!(kpa, (240.0, 240.0, 230.0, 230.0));
+        assert_eq!(state().tire_pressure_unit, Some(TirePressureUnit::Kpa));
         let bar = front_rear(
             [0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             [0x7E, 0x17, 0xDC, 0x00, 0x18, 0x17, 0x18, 0x17],
         );
         assert_eq!(bar, (240.0, 240.0, 230.0, 230.0));
+        assert_eq!(state().tire_pressure_unit, Some(TirePressureUnit::Bar));
         let psi = front_rear(PSI, [0xF4, 0xAB, 0xEB, 0x00, 0x23, 0x22, 0x23, 0x22]);
         assert!((psi.0 - 241.3).abs() < 0.1 && (psi.2 - 234.4).abs() < 0.1);
+        assert_eq!(state().tire_pressure_unit, Some(TirePressureUnit::Psi));
     }
 
     #[test]
