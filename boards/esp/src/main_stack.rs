@@ -28,6 +28,11 @@ fn bounds() -> (usize, usize) {
 
 /// Paints the main stack below the caller. Call once, early, from a task (they all run
 /// on the main stack).
+///
+/// Never inlined: `marker` has to be below every caller's frame. Inlined into the main
+/// task, whose frame is over 4 KB, it is above that frame's own locals, and they would be
+/// painted over.
+#[inline(never)]
 pub(crate) fn paint() {
     let (end, start) = bounds();
     let marker = 0u32;

@@ -26,6 +26,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    board_esp::start_boot_watchdog(peripherals.LPWR);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
 
     esp_rtos::start(timg0.timer0, unsafe { esp_hal::interrupt::software::SoftwareInterrupt::<0>::steal() });

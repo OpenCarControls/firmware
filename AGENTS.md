@@ -25,7 +25,8 @@ Rules for AI agents working in this repo. Project knowledge (architecture, BLE, 
 
 ### Git & files
 *   `config.toml` is gitignored and holds per-developer secrets (WiFi credentials, pins). Never commit it or print its contents; edit `config.toml.example` for defaults.
-*   Don't commit build artifacts or `.bin` images.
+*   Don't commit build artifacts or `.bin` images, except the bootloaders in `boards/esp/bootloader/` (see its README).
+*   `.firmware-dev-key` and the release's private key are secrets: never commit or print them (see `docs/ota.md`, "Keys").
 *   Commits use conventional-commit style (`feat(scope):`, `fix(scope):`, `chore:`), matching the existing history.
 
 ### Keeping docs current

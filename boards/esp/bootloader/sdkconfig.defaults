@@ -1,0 +1,14 @@
+# Boot an updated firmware once on trial: unless it marks itself valid, the next reset
+# goes back to the previous one (docs/ota.md, "Rollback").
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# A firmware that hangs before it starts its own watchdog is reset too.
+CONFIG_BOOTLOADER_WDT_ENABLE=y
+CONFIG_BOOTLOADER_WDT_TIME_MS=9000
+# Read from the image header at boot, as espflash's own bootloaders do.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+# The partition table is partitions.csv's, at the default offset.
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_BOOTLOADER_LOG_LEVEL_INFO=y

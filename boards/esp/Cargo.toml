@@ -17,6 +17,7 @@ hardware = [
     "dep:embedded-hal-bus",
     "dep:embedded-hal",
     "dep:embedded-storage",
+    "dep:esp-bootloader-esp-idf",
     "dep:esp-hal",
     "dep:esp-println",
     "dep:esp-radio",
@@ -28,7 +29,6 @@ hardware = [
     "dep:prost",
     "dep:rust-mqtt",
     "dep:static_cell",
-    "dep:embassy-embedded-hal",
     "dep:embedded-storage-async",
     "dep:rand_core",
 ]
@@ -63,6 +63,7 @@ esp32 = [
     "hardware",
     "mqtt-tls",
     "lan",
+    "esp-bootloader-esp-idf/esp32",
     "esp-hal/esp32",
     "esp-println/esp32", "esp-println/auto",
     "esp-radio/esp32",
@@ -73,6 +74,7 @@ esp32s3 = [
     "hardware",
     "mqtt-tls",
     "lan",
+    "esp-bootloader-esp-idf/esp32s3",
     "esp-hal/esp32s3",
     "esp-println/esp32s3", "esp-println/auto",
     "esp-radio/esp32s3",
@@ -83,6 +85,7 @@ esp32c3 = [
     "hardware",
     "mqtt-tls",
     "lan-one-client",
+    "esp-bootloader-esp-idf/esp32c3",
     "esp-hal/esp32c3",
     "esp-println/esp32c3", "esp-println/jtag-serial",
     "esp-radio/esp32c3",
@@ -93,6 +96,7 @@ esp32c6 = [
     "hardware",
     "mqtt-tls",
     "lan",
+    "esp-bootloader-esp-idf/esp32c6",
     "esp-hal/esp32c6",
     "esp-println/esp32c6", "esp-println/auto",
     "esp-radio/esp32c6",
@@ -114,6 +118,9 @@ embedded-hal-bus = { version = "0.3.0", optional = true }
 embedded-io = { version = "0.7", default-features = false }
 embedded-io-async = { workspace = true }
 embedded-storage = { version = "0.3.1", optional = true }
+# Partition table and OTA data, for firmware updates. Also in the generated app (its
+# app descriptor), at this version.
+esp-bootloader-esp-idf = { version = "0.5.0", default-features = false, features = ["validation"], optional = true }
 esp-hal = { version = "=1.1.2", default-features = false, features = ["unstable"], optional = true }
 esp-println = { version = "0.17.0", default-features = false, features = ["log-04"], optional = true }
 esp-radio = { version = "0.18.0", default-features = false, features = ["wifi", "ble", "coex", "unstable"], optional = true }
@@ -129,7 +136,6 @@ static_cell = { version = "2.1.1", optional = true }
 bt-hci = { version = "0.8.1", default-features = false }
 trouble-host = { version = "0.6.0", features = ["derive", "security", "default-packet-pool-mtu-255"] }
 sequential-storage = { version = "8" }
-embassy-embedded-hal = { version = "0.6.0", optional = true }
 embedded-storage-async = { version = "0.4", optional = true }
 rand_core = { version = "0.6", default-features = false, optional = true }
 # MbedTLS's RNG trait (`mbedtls-rs` takes a rand_core 0.10 `CryptoRng`).
@@ -148,7 +154,6 @@ esp-alloc = { version = "0.10.0", optional = true }
 [package.metadata.xtask-only-deps]
 esp-alloc = "0.10.0"
 esp-backtrace = "0.19.0"
-esp-bootloader-esp-idf = "0.5.0"
 embedded-test = "0.7"
 
 [dev-dependencies]

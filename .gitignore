@@ -41,4 +41,8 @@ dist/*
 
 # Firmware images (e.g. stock WiCAN firmware kept for restoring a device)
 *.bin
+!boards/esp/bootloader/*.bin
 .lan-client.json
+
+# The key your development builds accept updates from (docs/ota.md)
+.firmware-dev-key

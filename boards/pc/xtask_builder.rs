@@ -174,7 +174,11 @@ impl TargetBuilder for Builder {
         let pc_hw = Self::get_pc_hw(config);
         let vehicle_platform = &config.target.platform;
 
-        let (platform_id, can_bus_count) = crate::load_platform_meta(vehicle_platform);
+        let crate::PlatformMeta {
+            platform_id,
+            can_bus_count,
+            ..
+        } = crate::load_platform_meta(vehicle_platform);
         let (vehicle_crate_name, vehicle_crate_ident) =
             crate::load_vehicle_crate_info(vehicle_platform);
 
@@ -311,7 +315,8 @@ impl TargetBuilder for Builder {
             .replace("{MQTT_DRIVER_SPAWN}", &mqtt_driver_spawn)
             .replace("{CAN_LOGGER_SPAWN}", &can_logger_spawn)
             .replace("{LAN_SPAWN}", &lan_spawn)
-            .replace("{BUILD_KIND_INIT}", &crate::build_kind_init(config));
+            .replace("{BUILD_KIND_INIT}", &(crate::build_kind_init(config)
+                + &crate::firmware_package::firmware_build_init(config, "PC", false)));
 
         fs::create_dir_all(".app_build/src").expect("Failed to create .app_build/src");
         fs::write(".app_build/Cargo.toml", cargo_toml)

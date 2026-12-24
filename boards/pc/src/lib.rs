@@ -155,6 +155,10 @@ pub async fn system_command_task() {
             | Some(core_interface::proto::system_command::Action::SetWifiNetwork(_))
             | Some(core_interface::proto::system_command::Action::ClearWifiNetwork(_))
             | Some(core_interface::proto::system_command::Action::ScanWifiNetworks(_))
+            | Some(core_interface::proto::system_command::Action::StartFirmwareUpdate(_))
+            | Some(core_interface::proto::system_command::Action::FirmwareData(_))
+            | Some(core_interface::proto::system_command::Action::FinishFirmwareUpdate(_))
+            | Some(core_interface::proto::system_command::Action::CancelFirmwareUpdate(_))
             | None => {}
         }
     }

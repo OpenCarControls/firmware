@@ -2,7 +2,7 @@
 
 Open Car Firmware is an embedded Rust monorepo for the hardware controller (ESP32 / Raspberry Pi). It handles CAN bus reading/writing, BLE/WiFi/LTE connections, and OTA updates.
 
-Related docs: [BLE](ble.md) · [CAN bus](can.md) · [WiFi](wifi.md) · [LAN direct](lan.md) · [MQTT relay](mqtt-relay.md) · [LTE](lte.md) · [Vehicle commands](commands.md) · [Testing](testing.md) · [Releases & OTA](releases.md) · [Hardware setup](hardware-setup.md)
+Related docs: [BLE](ble.md) · [CAN bus](can.md) · [WiFi](wifi.md) · [LAN direct](lan.md) · [MQTT relay](mqtt-relay.md) · [LTE](lte.md) · [Vehicle commands](commands.md) · [Testing](testing.md) · [Releases](releases.md) · [Firmware updates](ota.md) · [Hardware setup](hardware-setup.md)
 
 ## Cargo workspace & xtask
 
@@ -42,7 +42,8 @@ The actual binary entry point. Generated fresh by `xtask` before every build fro
 
 *   The `board` and `platform` values in `config.toml` can be overridden at the CLI with `--board` and `--platform`, e.g. `cargo xtask build --board pc`.
 *   `--debug` produces an unoptimised build (no `--release`; default is release) for `build`, `flash` and `run`; `clippy` always lints the release build. The debug binary is what the VS Code probe-rs debugger launch config points at, and the only one with the vehicle simulation (`[debug] start_simulation`).
-*   `--production` builds a release image: the generated `main.rs` calls `core_interface::declare_production_build()`, which removes the CAN dev write lock (see [CAN](can.md#read-write-policy)). Only the release workflow passes it; every other build is a development build and keeps the lock. It is independent of `--debug`.
+*   `--production` builds a release image: the generated `main.rs` calls `core_interface::declare_production_build()`, which removes the CAN dev write lock (see [CAN](can.md#read-write-policy)). It also accepts only updates signed with the release key (see [Firmware updates](ota.md#keys)). Only the release workflow passes it; every other build is a development build and keeps the lock. It is independent of `--debug`.
+*   `cargo xtask package` builds the files of a release into `dist/`, and `--version` sets the version the firmware reports (see [Firmware updates](ota.md#making-a-package)).
 *   **`config.toml` is gitignored.** It holds per-developer settings (WiFi credentials, CAN pins, etc.) and must never be committed. The tracked template is `config.toml.example`. On first invocation, if `config.toml` is absent and `config.toml.example` exists, xtask copies the example into place so a bare clone compiles without manual setup. This auto-copy only triggers for the default `"config.toml"` path — passing an explicit positional config path bypasses it.
 *   For ESP builds, the generated `.app_build/Cargo.toml` carries `esp-radio = { version = "0.18.0", features = ["wifi", "ble", "unstable"] }` and `esp-storage = { version = "0.9.0", features = ["critical-section"] }` as **direct** dependencies so xtask can forward chip features as `esp-radio/{mcu}` and `esp-storage/{mcu}`; it also pins `esp-alloc = "0.10.0"`.
 *   **`bitvec` patch (ESP):** the released `bitvec` 1.0 pulls in `radium`, which doesn't build for Xtensa (no 64-bit atomics), so the root `Cargo.toml` patches `bitvec` to a git rev. xtask copies that `[patch]` table into the generated `.app_build`/`.app_test_build` crates and deletes their `Cargo.lock` on every generation (ESP builder only) so the patch is always resolved afresh. The cost is that those builds aren't locked; both go away once a `bitvec` release with the fix ships (tracked with the reproducible-builds item in contracts#11).
@@ -61,7 +62,7 @@ The actual binary entry point. Generated fresh by `xtask` before every build fro
 | `BLE_RX_CHANNEL` | board → core | `AppToDevice` | Raw inbound proto from BLE driver |
 | `BLE_TX_CHANNEL` | core → board | `DeviceToApp` | Responses and system state to the BLE driver; only filled while the link is up |
 | `BLE_STATE_TX` | core → board | `DeviceToApp` | Newest vehicle state for BLE (a `Signal`: one value, overwritten); sent after `BLE_TX_CHANNEL` |
-| `SYSTEM_COMMAND_CHANNEL` | core → board | `SystemCommand` | BLE only; board handles restart (already answered by core, see [BLE](ble.md#restart)) and phone removal (the CAN read-write commands, `ListPairedPhones` and phone validation are handled in core) |
+| `SYSTEM_COMMAND_CHANNEL` | core → board | `SystemCommand` | BLE only; board handles restart (already answered by core, see [BLE](ble.md#restart)) and phone removal (firmware updates reach it as `FirmwareOp`s, see [Firmware updates](ota.md); the CAN read-write commands, `ListPairedPhones` and phone validation are handled in core) |
 | `BASIC_CMD_CHANNEL` | core → vehicle | `InboundCommand` | From BLE and the secure channel |
 | `ADVANCED_CMD_CHANNEL` | core → vehicle | `InboundCommand` | From BLE and the secure channel |
 | `CMD_RESP_CHANNEL` | vehicle → core | `(Transport, CommandResponse)` | Transport tag routes response back |

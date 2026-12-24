@@ -193,6 +193,93 @@ async fn handle_can_dev_write_unlock(source_device_id: &[u8], unlocked: bool) ->
 
 // ── Restart ───────────────────────────────────────────────────────────────────
 
+// ── Firmware update ───────────────────────────────────────────────────────────
+
+/// The firmware update commands (`firmware_update.rs`). BLE only, from the phones that may
+/// restart the device, which an update does. `None` when the board answers later, through
+/// [`answer_firmware_command`].
+async fn handle_firmware_update(
+    source_device_id: &[u8],
+    message_id: u64,
+    action: proto::system_command::Action,
+) -> Option<SystemAnswer> {
+    use crate::firmware_update as update;
+    use proto::system_command::Action;
+    if let Some(refusal) = restart_refusal(source_device_id).await {
+        return Some(Err(Refusal {
+            message: match refusal.status {
+                proto::CommandStatusCode::RejectedNotValidated => UPDATE_NOT_VALIDATED,
+                _ => UPDATE_NOT_BONDED,
+            },
+            ..refusal
+        }));
+    }
+    let now_ms = embassy_time::Instant::now().as_millis();
+    let refused = match action {
+        Action::StartFirmwareUpdate(cmd) => {
+            return Some(firmware_answer(update::start_firmware_update(
+                source_device_id,
+                &cmd,
+                now_ms,
+            )));
+        }
+        Action::CancelFirmwareUpdate(_) => {
+            return Some(
+                update::cancel_firmware_update()
+                    .map(|()| None)
+                    .map_err(firmware_refusal),
+            );
+        }
+        Action::FirmwareData(cmd) => {
+            update::receive_firmware_data(source_device_id, message_id, cmd, now_ms)
+        }
+        Action::FinishFirmwareUpdate(_) => {
+            update::finish_firmware_update(source_device_id, message_id, now_ms)
+        }
+        _ => return None,
+    };
+    refused.err().map(|e| Err(firmware_refusal(e)))
+}
+
+const UPDATE_NOT_BONDED: &str = "command rejected: only a bonded phone can update the device";
+const UPDATE_NOT_VALIDATED: &str =
+    "command rejected: only a phone validated in this car can update the device";
+
+fn firmware_refusal(e: crate::firmware_update::Refused) -> Refusal {
+    Refusal {
+        status: proto::CommandStatusCode::Failed,
+        message: e.message(),
+        result: Some(proto::system_command_result::Result::FirmwareRefusal(
+            proto::FirmwareRefusal {
+                reason: e.reason as i32,
+                next_offset: e.next_offset,
+            },
+        )),
+    }
+}
+
+fn firmware_answer(
+    progress: Result<proto::FirmwareUpdateProgress, crate::firmware_update::Refused>,
+) -> SystemAnswer {
+    progress
+        .map(|progress| {
+            Some(proto::system_command_result::Result::FirmwareUpdate(
+                progress,
+            ))
+        })
+        .map_err(firmware_refusal)
+}
+
+/// Answers a firmware command once the board has done its part (`firmware_op_done`).
+pub(crate) async fn answer_firmware_command(
+    message_id: u64,
+    progress: Result<proto::FirmwareUpdateProgress, crate::firmware_update::Refused>,
+) {
+    send_system_command_response(message_id, firmware_answer(progress)).await;
+}
+
+// ── Restart rule ──────────────────────────────────────────────────────────────
+
 const RESTART_NOT_BONDED: &str = "command rejected: only a bonded phone can restart the device";
 
 /// Once a phone is validated for this car, a merely bonded phone can't restart the device:
@@ -571,6 +658,10 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///   - `set_mqtt_client_certificate` (deprecated, mTLS was removed) → refused (`FAILED`)
 ///   - `get_state_key` → handled here (`sealed_state.rs`), from a phone with a client key
 ///     enrolled (`REJECTED_NOT_VALIDATED` otherwise), answered with the state key
+///   - `start_firmware_update` / `firmware_data` / `finish_firmware_update` /
+///     `cancel_firmware_update` → handled here (`firmware_update.rs`), from the phones that
+///     may restart the device, answered with the progress or a `FirmwareRefusal`; data and
+///     finish are answered once the board has done them
 ///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
 ///     they would remove a validated phone and the sender isn't validated (answered with a
 ///     `REJECTED_NOT_VALIDATED` response)
@@ -702,6 +793,18 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 // Answered by `answer_wifi_scan` once the board's scan is done.
                 if let Err(e) = crate::wifi::request_wifi_scan(&source_device_id, msg.message_id) {
                     send_system_command_response(msg.message_id, Err(wifi_refusal(e))).await;
+                }
+            }
+            Some(
+                action @ (proto::system_command::Action::StartFirmwareUpdate(_)
+                | proto::system_command::Action::FirmwareData(_)
+                | proto::system_command::Action::FinishFirmwareUpdate(_)
+                | proto::system_command::Action::CancelFirmwareUpdate(_)),
+            ) => {
+                if let Some(answer) =
+                    handle_firmware_update(&source_device_id, msg.message_id, action).await
+                {
+                    send_system_command_response(msg.message_id, answer).await;
                 }
             }
             None => {}

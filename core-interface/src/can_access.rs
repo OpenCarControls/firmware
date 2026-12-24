@@ -174,6 +174,11 @@ pub fn try_take_can_read_write_approval_to_store() -> Option<Option<CarDigest>> 
     APPROVAL_TO_STORE.try_take()
 }
 
+/// The approved car, for the board to write again when it has to rewrite its store.
+pub fn approved_car() -> Option<CarDigest> {
+    POLICY.lock(|p| p.borrow().approval)
+}
+
 /// The approval compared with the identified car.
 pub fn can_read_write_approval() -> proto::CanReadWriteApproval {
     let platform_confirmed = crate::can::is_car_identity_confirmed();
@@ -294,6 +299,7 @@ pub fn can_access_state() -> proto::CanAccessState {
 /// broker (`mqtt_broker.rs`), the epoch of the sealed state's key (`sealed_state.rs`) and
 /// its WiFi and LTE status (`wifi.rs`).
 pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
+    let build = crate::firmware_update::firmware_build();
     proto::DeviceToApp {
         timestamp_ms,
         wall_clock_ms: crate::wall_clock::wall_clock_ms_at(timestamp_ms),
@@ -309,6 +315,10 @@ pub fn can_access_state_update(timestamp_ms: u64) -> proto::DeviceToApp {
                     state_key_epoch: crate::sealed_state::state_key_epoch(),
                     wifi: crate::wifi::wifi_state(),
                     lte: crate::wifi::lte_state(),
+                    firmware: crate::firmware_update::firmware_state(),
+                    firmware_version: build.map(|b| b.version.into()).unwrap_or_default(),
+                    hardware_type: build.map(|b| b.hardware_type.into()).unwrap_or_default(),
+                    uptime_s: (timestamp_ms / 1000) as u32,
                     ..Default::default()
                 }),
                 vehicle_state: None,
@@ -335,6 +345,7 @@ type AccessStates = (
     Option<u32>,
     Option<proto::WifiState>,
     Option<proto::LteState>,
+    Option<proto::FirmwareState>,
 );
 
 /// Queues [`can_access_state_update`] on BLE if the state changed since the last one
@@ -349,6 +360,7 @@ pub fn publish_can_access_state(timestamp_ms: u64) -> bool {
         crate::sealed_state::state_key_epoch(),
         crate::wifi::wifi_state(),
         crate::wifi::lte_state(),
+        crate::firmware_update::firmware_state(),
     );
     let due = LAST_PUBLISHED.lock(|last| match last.borrow().as_ref() {
         Some((sent, sent_at)) => {

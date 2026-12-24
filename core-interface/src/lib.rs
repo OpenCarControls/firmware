@@ -16,6 +16,7 @@ mod channels;
 mod client_keys;
 mod dedupe;
 mod dispatch;
+mod firmware_update;
 mod identity;
 mod isotp;
 mod lan;
@@ -110,8 +111,8 @@ pub use isotp::{
 
 // CAN read-write policy (car fingerprint, owner approval, dev lock)
 pub use can_access::{
-    CAN_ACCESS_REPEAT_MS, CanAccessError, CarDigest, approve_can_read_write, can_access_state,
-    can_access_state_update, can_read_only_reason, can_read_write_approval,
+    CAN_ACCESS_REPEAT_MS, CanAccessError, CarDigest, approve_can_read_write, approved_car,
+    can_access_state, can_access_state_update, can_read_only_reason, can_read_write_approval,
     can_read_write_approval_to_store, confirm_car_fingerprint, declare_production_build,
     has_can_dev_write_lock, is_can_dev_write_unlocked, is_car_fingerprint_confirmed,
     publish_can_access_state, publish_can_access_task, resend_can_access_state,
@@ -235,6 +236,15 @@ pub use validation::{
     complete_validation_action, complete_validation_action_at, current_validation_challenge,
     declare_validation_methods, reset_phone_validation_for_tests, set_random_source,
     tick_validation, validation_challenge_receiver,
+};
+
+// Firmware updates over BLE
+pub use firmware_update::{
+    FIRMWARE_IDLE_TIMEOUT_MS, FIRMWARE_MAX_DATA_BYTES, FIRMWARE_MAX_DATA_IN_FLIGHT,
+    FIRMWARE_MAX_MANIFEST_BYTES, FIRMWARE_SIGNATURE_LABEL, FirmwareBuild, FirmwareOp,
+    FirmwareOpError, FirmwareTicket, ImageHasher, declare_firmware_build, declare_firmware_slot,
+    firmware_build, firmware_confirmed, firmware_op_done, firmware_state, may_activate_firmware,
+    next_firmware_op, report_car_parked, reset_firmware_update_for_tests, try_next_firmware_op,
 };
 
 // Pairing lifecycle state

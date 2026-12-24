@@ -1,3 +1,5 @@
+mod firmware_package;
+
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -22,6 +24,9 @@ pub struct Config {
     /// `--production`: a release image. Set from the command line, not `config.toml`.
     #[serde(skip)]
     pub production: bool,
+    /// `--version`: the release's version. Development builds get one from the commit.
+    #[serde(skip)]
+    pub version: String,
     #[serde(default)]
     pub debug: DebugConfig,
 }
@@ -60,6 +65,11 @@ pub fn check_debug_options(
         }
     }
     Ok(())
+}
+
+pub fn fail(message: &str) -> ! {
+    eprintln!("\u{274c} {message}");
+    exit(1);
 }
 
 /// The lines the generated `main.rs` runs after `core_interface::init`. A `--production`
@@ -289,11 +299,20 @@ pub fn ws_dep_version(workspace_deps: &toml::Value, name: &str) -> String {
     }
 }
 
-/// Reads `contracts/opencar/cars/<platform>/v1/meta.toml` and returns `(platform_id, can_bus_count)`.
+/// What a platform's `meta.toml` says about it.
+pub struct PlatformMeta {
+    /// The protobuf package, e.g. `opencar.cars.egmp.v1`. Not the hyphenated name.
+    pub platform_name: String,
+    pub platform_id: u32,
+    pub can_bus_count: usize,
+}
+
+/// Reads `contracts/opencar/cars/<platform>/v1/meta.toml`.
 /// `platform` is the hyphenated name from `config.toml` (e.g. `"virtual-car"`).
-pub fn load_platform_meta(platform: &str) -> (u32, usize) {
+pub fn load_platform_meta(platform: &str) -> PlatformMeta {
     #[derive(Deserialize)]
-    struct PlatformMeta {
+    struct MetaToml {
+        platform_name: String,
         platform_id: String,
         can_bus_count: usize,
     }
@@ -304,13 +323,17 @@ pub fn load_platform_meta(platform: &str) -> (u32, usize) {
     );
     let meta_str = fs::read_to_string(&meta_path)
         .unwrap_or_else(|_| panic!("Could not read platform meta: {}", meta_path));
-    let meta: PlatformMeta = toml::from_str(&meta_str).expect("Invalid platform meta.toml format");
+    let meta: MetaToml = toml::from_str(&meta_str).expect("Invalid platform meta.toml format");
     let hex = meta
         .platform_id
         .trim_start_matches("0x")
         .trim_start_matches("0X");
     let platform_id = u32::from_str_radix(hex, 16).expect("Invalid platform_id hex in meta.toml");
-    (platform_id, meta.can_bus_count)
+    PlatformMeta {
+        platform_name: meta.platform_name,
+        platform_id,
+        can_bus_count: meta.can_bus_count,
+    }
 }
 
 /// Reads `cars/<platform>/Cargo.toml` and returns `(crate_name, crate_ident)`.
@@ -560,10 +583,24 @@ fn main() {
 
     let command = args.get(1).map(|s| s.as_str()).unwrap_or("");
     match command {
-        "build" | "run" | "clippy" | "test" | "flash" | "ide" => {}
+        "build" | "run" | "clippy" | "test" | "flash" | "ide" | "package" => {}
+        // Needs no configuration.
+        "keygen" => {
+            let Some(path) = args.get(2) else {
+                fail("Usage: cargo xtask keygen <new private key file>");
+            };
+            match firmware_package::create_key(path) {
+                Ok(public) => println!(
+                    "Private key: {path}. Public key:\n{}",
+                    firmware_package::to_hex(public.as_bytes())
+                ),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <build|run|clippy|test|flash|ide> [config_file.toml] [--board <board>] [--platform <platform>] [--on-hardware] [--debug] [--production] [--port <port>] [--monitor]"
+                "Usage: cargo xtask <build|run|clippy|test|flash|ide|package|keygen> [config_file.toml] [--board <board>] [--platform <platform>] [--on-hardware] [--debug] [--production] [--version <version>] [--port <port>] [--monitor]"
             );
             exit(1);
         }
@@ -576,6 +613,7 @@ fn main() {
     let mut on_hardware = false;
     let mut release = true;
     let mut production = false;
+    let mut version: Option<String> = None;
     let mut flash_port: Option<String> = None;
     let mut flash_monitor = false;
 
@@ -596,6 +634,9 @@ fn main() {
             }
             "--production" => {
                 production = true;
+            }
+            "--version" => {
+                version = remaining.next().cloned();
             }
             "--port" => {
                 flash_port = remaining.next().cloned();
@@ -665,6 +706,7 @@ fn main() {
     }
 
     config.production = production;
+    config.version = version.unwrap_or_else(firmware_package::dev_version);
     if let Some(board) = override_board {
         config.target.board = Some(board);
     }
@@ -686,7 +728,7 @@ fn main() {
 
     builder.validate(&config);
 
-    let builds_image = matches!(command, "build" | "flash" | "run");
+    let builds_image = matches!(command, "build" | "flash" | "run" | "package");
     if let Err(e) = check_debug_options(&config.debug, config.production, release, builds_image) {
         eprintln!("\u{274c} {e}");
         exit(1);
@@ -716,6 +758,16 @@ fn main() {
                 "flash" => {
                     builder.compile(&config, release);
                     builder.flash(&config, flash_port.as_deref(), flash_monitor, release);
+                }
+                "package" => {
+                    if production && config.version.contains("-dev") {
+                        fail("a --production package needs a --version");
+                    }
+                    if !release {
+                        fail("a package is a release build: leave --debug out");
+                    }
+                    builder.compile(&config, release);
+                    builder.package(&config);
                 }
                 _ => unreachable!(),
             }
@@ -942,6 +994,11 @@ pub trait TargetBuilder {
     }
 
     // On-hardware test support (opt-in per board)
+    /// Writes the signed package the app updates a device with (docs/ota.md).
+    fn package(&self, _config: &Config) {
+        fail("this board's firmware can't be updated over Bluetooth");
+    }
+
     fn generate_app_test_build(&self, _config: &Config) {
         eprintln!("On-hardware tests are not supported for this board.");
         exit(1);
