@@ -163,6 +163,23 @@ fn snapshot_capture_reads_the_live_policy() {
 }
 
 #[test]
+fn the_unavailable_reason_is_the_message_as_a_sentence() {
+    let reason = |rejection: Rejection| rejection.unavailable_reason();
+    assert_eq!(
+        reason(Rejection::Unmet("command rejected: the car isn't in Ready")).as_deref(),
+        Some("The car isn't in Ready.")
+    );
+    assert_eq!(
+        reason(Rejection::NoCarData).as_deref(),
+        Some("No data from the car yet.")
+    );
+    // The app knows this one from the CAN access state.
+    assert_eq!(reason(Rejection::ReadOnly("CAN logging is active")), None);
+    // Not part of the availability.
+    assert_eq!(reason(Rejection::TooSoon(Duration::from_secs(1))), None);
+}
+
+#[test]
 fn rejection_response_is_unavailable_with_the_message() {
     let response = rejection_response(7, &Rejection::ReadOnly("CAN logging is active"));
     assert_eq!(response.message_id, 7);

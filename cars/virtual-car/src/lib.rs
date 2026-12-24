@@ -437,7 +437,7 @@ fn door_lock_requirements(state: &VirtualCarState) -> CommandRequirements {
 /// Tells `core-interface` which commands are available, from the same requirements the
 /// handlers check, and whether the simulated car is in park. Called every second.
 pub async fn report_availability() {
-    use core_interface::proto::CommandAvailabilityState::{Available, Unavailable};
+    use core_interface::Availability;
     let door_lock = {
         let state = CAR_STATE.lock().await;
         core_interface::report_car_parked(
@@ -445,20 +445,15 @@ pub async fn report_availability() {
                 .gear
                 .map(|gear| gear == proto::advanced_state::Gear::Park as i32),
         );
-        door_lock_requirements(&state)
-            .check(&SIMULATED_SNAPSHOT)
-            .is_ok()
+        Availability::from(door_lock_requirements(&state).check(&SIMULATED_SNAPSHOT))
     };
     core_interface::report_command_availability(
         core_interface::CommandKind::Basic,
-        &[(
-            DOOR_LOCK_COMMAND_ID,
-            if door_lock { Available } else { Unavailable },
-        )],
+        &[(DOOR_LOCK_COMMAND_ID, door_lock)],
     );
     core_interface::report_command_availability(
         core_interface::CommandKind::Advanced,
-        &[(TOGGLE_CUSTOM_STATE1_COMMAND_ID, Available)],
+        &[(TOGGLE_CUSTOM_STATE1_COMMAND_ID, Availability::Available)],
     );
 }
 

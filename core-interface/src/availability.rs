@@ -19,10 +19,15 @@
 //! advanced commands always unavailable ([`client_command_availability_at`]): `lan.rs` and
 //! `relay.rs` send it when it changes and repeat it at their own rate.
 //!
+//! An unavailable command carries the vehicle's reason, the first requirement it doesn't
+//! meet, for the app to show. When this module holds a command back instead, the reason is
+//! left out: the app knows it from another state, and the vehicle's would be beside the point.
+//!
 //! Commands are identified by their field number in the vehicle's command oneof, so this
 //! module stays vehicle-agnostic.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use core::cell::RefCell;
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -32,6 +37,7 @@ use embassy_time::{Duration, Instant, Timer};
 
 use crate::proto;
 use crate::proto::CommandAvailabilityState as State;
+use crate::requirements::Rejection;
 
 /// How often the availability is sent again while unchanged, like
 /// [`CAN_ACCESS_REPEAT_MS`](crate::CAN_ACCESS_REPEAT_MS).
@@ -48,10 +54,47 @@ pub enum CommandKind {
     Advanced,
 }
 
+/// What a vehicle reports about one command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    /// Not right now, with what [`CommandRequirements::check`](crate::CommandRequirements::check)
+    /// answered.
+    Unavailable(Rejection),
+    /// This car doesn't have it.
+    Unsupported,
+}
+
+impl Availability {
+    fn state(self) -> State {
+        match self {
+            Self::Available => State::Available,
+            Self::Unavailable(_) => State::Unavailable,
+            Self::Unsupported => State::Unsupported,
+        }
+    }
+
+    fn reason(self) -> Option<String> {
+        match self {
+            Self::Unavailable(rejection) => rejection.unavailable_reason(),
+            Self::Available | Self::Unsupported => None,
+        }
+    }
+}
+
+impl From<Result<(), Rejection>> for Availability {
+    fn from(check: Result<(), Rejection>) -> Self {
+        match check {
+            Ok(()) => Self::Available,
+            Err(rejection) => Self::Unavailable(rejection),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Report {
-    basic: BTreeMap<u32, State>,
-    advanced: BTreeMap<u32, State>,
+    basic: BTreeMap<u32, Availability>,
+    advanced: BTreeMap<u32, Availability>,
     /// When the vehicle last reported, `None` until it has.
     at_ms: Option<u64>,
 }
@@ -69,17 +112,30 @@ pub(crate) fn notify_availability_changed() {
     CHANGED.signal(());
 }
 
-/// Every command held back as unavailable, except those a car doesn't have.
+/// Every command held back as unavailable, without a reason, except those a car doesn't have.
 fn hold_back(availability: &mut proto::CommandAvailability) {
-    for state in availability
-        .basic
-        .values_mut()
-        .chain(availability.advanced.values_mut())
-    {
+    hold_back_set(
+        &mut availability.basic,
+        &mut availability.basic_unavailable_reasons,
+    );
+    hold_back_advanced(availability);
+}
+
+/// [`hold_back`] for the advanced commands only.
+fn hold_back_advanced(availability: &mut proto::CommandAvailability) {
+    hold_back_set(
+        &mut availability.advanced,
+        &mut availability.advanced_unavailable_reasons,
+    );
+}
+
+fn hold_back_set(states: &mut BTreeMap<u32, i32>, reasons: &mut BTreeMap<u32, String>) {
+    for state in states.values_mut() {
         if *state != State::Unsupported as i32 {
             *state = State::Unavailable as i32;
         }
     }
+    reasons.clear();
 }
 
 /// What the connected BLE phone is told at `now_ms`: [`command_availability_at`], with
@@ -105,11 +161,7 @@ pub fn client_command_availability_at(
     if !crate::phone_trust::is_phone_validated(client_id) {
         hold_back(&mut availability);
     }
-    for state in availability.advanced.values_mut() {
-        if *state != State::Unsupported as i32 {
-            *state = State::Unavailable as i32;
-        }
-    }
+    hold_back_advanced(&mut availability);
     Some(availability)
 }
 
@@ -122,10 +174,14 @@ static LAST_PUBLISHED: Mutex<
 
 /// Reports the availability of every command of `kind`, replacing the previous report for
 /// that kind. `now_ms` is the report time (`Instant::now().as_millis()`).
-pub fn report_command_availability_at(kind: CommandKind, entries: &[(u32, State)], now_ms: u64) {
+pub fn report_command_availability_at(
+    kind: CommandKind,
+    entries: &[(u32, Availability)],
+    now_ms: u64,
+) {
     let changed = REPORT.lock(|report| {
         let mut report = report.borrow_mut();
-        let map: BTreeMap<u32, State> = entries.iter().copied().collect();
+        let map: BTreeMap<u32, Availability> = entries.iter().copied().collect();
         let target = match kind {
             CommandKind::Basic => &mut report.basic,
             CommandKind::Advanced => &mut report.advanced,
@@ -141,30 +197,36 @@ pub fn report_command_availability_at(kind: CommandKind, entries: &[(u32, State)
 }
 
 /// [`report_command_availability_at`] now.
-pub fn report_command_availability(kind: CommandKind, entries: &[(u32, State)]) {
+pub fn report_command_availability(kind: CommandKind, entries: &[(u32, Availability)]) {
     report_command_availability_at(kind, entries, Instant::now().as_millis());
 }
 
 /// What the app is told at `now_ms`, or `None` while the vehicle has not reported.
 pub fn command_availability_at(now_ms: u64) -> Option<proto::CommandAvailability> {
-    let (mut basic, mut advanced, at_ms) = REPORT.lock(|report| {
+    let (basic, advanced, at_ms) = REPORT.lock(|report| {
         let report = report.borrow();
         (report.basic.clone(), report.advanced.clone(), report.at_ms)
     });
     let at_ms = at_ms?;
+    let states = |set: &BTreeMap<u32, Availability>| {
+        set.iter().map(|(&id, a)| (id, a.state() as i32)).collect()
+    };
+    let reasons = |set: &BTreeMap<u32, Availability>| {
+        set.iter()
+            .filter_map(|(&id, a)| Some((id, a.reason()?)))
+            .collect()
+    };
+    let mut availability = proto::CommandAvailability {
+        basic: states(&basic),
+        advanced: states(&advanced),
+        basic_unavailable_reasons: reasons(&basic),
+        advanced_unavailable_reasons: reasons(&advanced),
+    };
     let stale = now_ms.saturating_sub(at_ms) > REPORT_MAX_AGE_MS;
     if stale || crate::can::is_can_read_only() {
-        for state in basic.values_mut().chain(advanced.values_mut()) {
-            // A command a car doesn't have stays unsupported; everything else is held back.
-            if *state != State::Unsupported {
-                *state = State::Unavailable;
-            }
-        }
+        hold_back(&mut availability);
     }
-    Some(proto::CommandAvailability {
-        basic: basic.into_iter().map(|(k, v)| (k, v as i32)).collect(),
-        advanced: advanced.into_iter().map(|(k, v)| (k, v as i32)).collect(),
-    })
+    Some(availability)
 }
 
 /// [`command_availability_at`] now.

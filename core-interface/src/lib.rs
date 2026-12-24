@@ -137,9 +137,9 @@ pub use can_log::{
 
 // Command availability
 pub use availability::{
-    COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS, ble_command_availability_at,
-    client_command_availability_at, command_availability, command_availability_at,
-    command_availability_state_update, publish_command_availability,
+    Availability, COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS,
+    ble_command_availability_at, client_command_availability_at, command_availability,
+    command_availability_at, command_availability_state_update, publish_command_availability,
     publish_command_availability_task, report_command_availability, report_command_availability_at,
     resend_command_availability, reset_command_availability_for_tests,
 };

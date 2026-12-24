@@ -115,9 +115,11 @@ pub struct Requirement {
     /// `Some(true)` it holds, `Some(false)` it doesn't, `None` the state needed to tell isn't
     /// known yet. An unknown condition rejects the command (fail closed).
     pub holds: Option<bool>,
-    /// The rejection message when the condition doesn't hold.
+    /// The rejection message when the condition doesn't hold: "command rejected: " and a
+    /// clause without a final period. The app shows the clause as a sentence while the
+    /// command is unavailable ([`Rejection::unavailable_reason`]).
     pub unmet: &'static str,
-    /// The rejection message when it isn't known.
+    /// The rejection message when it isn't known, in the same form.
     pub unknown: &'static str,
 }
 
@@ -273,6 +275,9 @@ impl Default for RepeatGuard {
 
 // ── Rejection ─────────────────────────────────────────────────────────────────
 
+/// How every rejection message starts, the vehicles' included.
+const REJECTED_PREFIX: &str = "command rejected: ";
+
 /// Why a command was not run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -293,6 +298,21 @@ pub enum Rejection {
 }
 
 impl Rejection {
+    /// Why a command is unavailable, as a sentence the app shows as is: the message without
+    /// its "command rejected: " ("The car is driving."). `None` for a read-only device, which
+    /// the app knows from the CAN access state, and for the repeat limit, which doesn't make
+    /// a command unavailable.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        if matches!(self, Rejection::ReadOnly(_) | Rejection::TooSoon(_)) {
+            return None;
+        }
+        let message = self.message();
+        let reason = message.strip_prefix(REJECTED_PREFIX).unwrap_or(&message);
+        let mut chars = reason.chars();
+        let first = chars.next()?;
+        Some(format!("{}{}.", first.to_uppercase(), chars.as_str()))
+    }
+
     /// The message for the app. The read-only wording matches the dispatcher's.
     pub fn message(&self) -> String {
         match self {

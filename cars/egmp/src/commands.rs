@@ -9,10 +9,9 @@
 //! with its minimum interval between two runs (`CommandRequirements::min_interval`).
 
 use alloc::vec::Vec;
-use core_interface::proto::CommandAvailabilityState as Availability;
 use core_interface::{
-    ActivityClock, CommandKind, CommandRequirements, Rejection, RepeatGuard, Requirement, Snapshot,
-    report_command_availability,
+    ActivityClock, Availability, CommandKind, CommandRequirements, Rejection, RepeatGuard,
+    Requirement, Snapshot, report_command_availability,
 };
 use embassy_time::Duration;
 
@@ -150,7 +149,8 @@ pub fn advanced_command_id(action: &proto::advanced_command::Action) -> u32 {
 
 /// Each basic command with the requests the app can make of it. A command is available when
 /// at least one of them would be accepted, so a command whose requirements depend on the
-/// request (locking and unlocking, say) lists each one.
+/// request (locking and unlocking, say) lists each one. When all are refused, the app is told
+/// why the first one is.
 fn basic_variants() -> Vec<(u32, Vec<Action>)> {
     use command_id::*;
     alloc::vec![
@@ -181,12 +181,14 @@ fn basic_variants() -> Vec<(u32, Vec<Action>)> {
     ]
 }
 
-fn availability(accepted: bool) -> Availability {
-    if accepted {
-        Availability::Available
-    } else {
-        Availability::Unavailable
-    }
+/// The availability of a command from the check of each request the app can make of it:
+/// available when one passes, otherwise unavailable for the first one's reason. A command
+/// the app can make no request of is one the car doesn't have.
+fn availability(checks: impl IntoIterator<Item = Result<(), Rejection>>) -> Availability {
+    checks
+        .into_iter()
+        .reduce(|first, check| check.or(first))
+        .map_or(Availability::Unsupported, Availability::from)
 }
 
 /// What the app is told about each basic command: available exactly when
@@ -195,30 +197,29 @@ pub fn basic_availability(state: &EgmpCarState, snapshot: &Snapshot) -> Vec<(u32
     basic_variants()
         .into_iter()
         .map(|(id, actions)| {
-            let accepted = actions
+            let checks = actions
                 .iter()
-                .any(|action| basic_requirements(action, state).check(snapshot).is_ok());
-            (id, availability(accepted))
+                .map(|action| basic_requirements(action, state).check(snapshot));
+            (id, availability(checks))
         })
         .collect()
 }
 
 /// What the app is told about each advanced command, see [`basic_availability`]. Starting
-/// and stopping preconditioning are one command: available when either would be accepted.
+/// and stopping preconditioning are one command: available when either would be accepted,
+/// otherwise unavailable for the reason it can't start.
 pub fn advanced_availability(
     state: &EgmpCarState,
     manual_requested: bool,
     snapshot: &Snapshot,
 ) -> Vec<(u32, Availability)> {
-    let accepted = [true, false].into_iter().any(|enable| {
+    let checks = [true, false].into_iter().map(|enable| {
         let action = proto::advanced_command::Action::BatteryPreconditioningCommand(
             proto::BatteryPreconditioningCommand { enable },
         );
-        advanced_requirements(&action, state, manual_requested)
-            .check(snapshot)
-            .is_ok()
+        advanced_requirements(&action, state, manual_requested).check(snapshot)
     });
-    alloc::vec![(command_id::BATTERY_PRECONDITIONING, availability(accepted))]
+    alloc::vec![(command_id::BATTERY_PRECONDITIONING, availability(checks))]
 }
 
 /// Whether the car is in park, for the firmware update, which waits for it
@@ -457,7 +458,9 @@ mod tests {
         assert_eq!(available(&ready_and_cold(), false), Availability::Available);
         assert_eq!(
             available(&heating, false),
-            Availability::Unavailable,
+            Availability::Unavailable(Rejection::Unmet(
+                "command rejected: the car is already preconditioning the battery on its own"
+            )),
             "the car's own"
         );
         assert_eq!(
@@ -465,6 +468,69 @@ mod tests {
             Availability::Available,
             "ours: can stop"
         );
+    }
+
+    #[test]
+    fn unavailable_preconditioning_says_why_it_cannot_start() {
+        let reason = |state: EgmpCarState| {
+            let list = advanced_availability(&state, false, &open_gate());
+            match avail(&list, command_id::BATTERY_PRECONDITIONING) {
+                Availability::Unavailable(rejection) => rejection.unavailable_reason(),
+                _ => None,
+            }
+        };
+        assert_eq!(reason(ready_and_cold()), None);
+        assert_eq!(
+            reason(EgmpCarState {
+                power_state: Some(proto::advanced_state::PowerState::On),
+                ..ready_and_cold()
+            })
+            .as_deref(),
+            Some("The car isn't in Ready.")
+        );
+        assert_eq!(
+            reason(EgmpCarState {
+                battery_minimum_temperature: Some(PRECONDITIONING_MAX_BATTERY_TEMPERATURE_C),
+                ..ready_and_cold()
+            })
+            .as_deref(),
+            Some("The battery is already warm.")
+        );
+        assert_eq!(
+            reason(EgmpCarState {
+                battery_soc: Some(PRECONDITIONING_MIN_SOC_PERCENT - 1),
+                ..ready_and_cold()
+            })
+            .as_deref(),
+            Some("The battery charge is too low.")
+        );
+    }
+
+    /// Every command unavailable with a reason must still fit in one BLE message
+    /// (`BLE_MAX_MESSAGE_BYTES`): an oversized update is dropped on the device.
+    #[test]
+    fn every_reason_at_once_fits_ble_message() {
+        let state = EgmpCarState::new();
+        let reasons = |list: Vec<(u32, Availability)>| {
+            list.into_iter()
+                .filter_map(|(id, a)| match a {
+                    Availability::Unavailable(rejection) => {
+                        Some((id, rejection.unavailable_reason()?))
+                    }
+                    _ => None,
+                })
+                .collect::<alloc::collections::BTreeMap<_, _>>()
+        };
+        let availability = core_interface::proto::CommandAvailability {
+            basic_unavailable_reasons: reasons(basic_availability(&state, &stale())),
+            advanced_unavailable_reasons: reasons(advanced_availability(&state, false, &stale())),
+            ..Default::default()
+        };
+        assert_eq!(availability.basic_unavailable_reasons.len(), 5);
+        assert_eq!(availability.advanced_unavailable_reasons.len(), 1);
+        // The states themselves take 4 bytes per command: leave them plenty of room.
+        let msg = core_interface::command_availability_state_update(u64::MAX, availability);
+        assert!(msg.encoded_len() <= core_interface::ble::BLE_MAX_MESSAGE_BYTES / 2);
     }
 
     #[test]
@@ -668,16 +734,14 @@ mod tests {
     fn a_silent_or_read_only_device_makes_everything_unavailable() {
         for snapshot in [stale(), read_only()] {
             let basic = basic_availability(&EgmpCarState::new(), &snapshot);
-            assert!(basic.iter().all(|(_, a)| *a == Availability::Unavailable));
+            let unavailable = |a: &Availability| matches!(a, Availability::Unavailable(_));
+            assert!(basic.iter().all(|(_, a)| unavailable(a)));
             assert!(
                 advanced_availability(&ready_and_cold(), true, &snapshot)
                     .iter()
-                    .all(|(_, a)| *a == Availability::Unavailable)
+                    .all(|(_, a)| unavailable(a))
             );
-            assert_eq!(
-                avail(&basic, command_id::DOOR_LOCK),
-                Availability::Unavailable
-            );
+            assert!(unavailable(&avail(&basic, command_id::DOOR_LOCK)));
         }
     }
 
@@ -698,14 +762,14 @@ mod tests {
 
     #[test]
     fn reported_availability_reaches_core_and_follows_the_policy() {
-        use core_interface::command_availability;
+        use core_interface::{command_availability, proto::CommandAvailabilityState as State};
         core_interface::reset_command_availability_for_tests();
         open_the_gate();
         block_on(report_availability());
         let shown = command_availability().expect("reported");
         assert_eq!(
             shown.basic[&command_id::FLASH_LIGHTS],
-            Availability::Available as i32
+            State::Available as i32
         );
 
         // Read-only again: core holds everything back without waiting for a new report.
@@ -715,7 +779,7 @@ mod tests {
             shown
                 .basic
                 .values()
-                .all(|a| *a == Availability::Unavailable as i32)
+                .all(|a| *a == State::Unavailable as i32)
         );
     }
 }
