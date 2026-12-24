@@ -71,7 +71,9 @@ pub use mqtt_broker::{
     public_key_sha256, reset_mqtt_broker_for_tests, restore_mqtt_broker,
     set_mqtt_broker_connection, set_mqtt_tls_support, try_take_mqtt_broker_to_store,
 };
-pub use types::{CanFilter, CanFrame, InboundCommand, StateAges, Transport, VehicleStatePayload};
+pub use types::{
+    CanFilter, CanFrame, InboundCommand, StateAges, SystemRequest, Transport, VehicleStatePayload,
+};
 pub use wifi::{
     ScannedWifiNetwork, WIFI_MAX_PASSWORD_BYTES, WIFI_MAX_SCAN_RESULTS, WIFI_MAX_SSID_BYTES,
     WifiNetwork, clear_wifi_network_settings, encode_wifi_network, finish_wifi_scan, lte_state,
@@ -257,7 +259,7 @@ pub use dedupe::{
 
 // Dispatch tasks
 pub use dispatch::{
-    handle_ble_message, handle_secure_message, process_ble_commands_task,
+    answer_system_request, handle_ble_message, handle_secure_message, process_ble_commands_task,
     reset_ble_controller_lease_for_tests, set_ble_controller_lease_ttl_s,
 };
 

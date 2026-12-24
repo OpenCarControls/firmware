@@ -2,9 +2,9 @@
 //!
 //! The stack's bonds (LTKs in the `BondStore`, the controller lists) are what
 //! authorizes a phone, so removing a phone has to go through the BLE task, which
-//! owns them. `system_command_task` queues a [`BondOp`] here once the pairing
-//! window check has passed; the BLE task applies it and keeps the paired-phone
-//! registry in `core-interface` mirroring the bonds.
+//! owns them. `system_command_task` queues a [`BondOp`] here for a removal the
+//! dispatcher let through; the BLE task applies it, keeps the paired-phone
+//! registry in `core-interface` mirroring the bonds, and answers the phone.
 //!
 //! The BLE task also owns the flash, so a restart goes through the same queue
 //! ([`BondOp::Restart`]): the task applies the ops queued before it, writes what
@@ -19,14 +19,44 @@ const DEVICE_ID_PREFIX: &[u8] = b"ble:";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
 pub(crate) enum BondOp {
-    Remove([u8; 6]),
-    Clear,
+    /// Remove the bond of the phone at `addr`, then answer `message_id`.
+    Remove { addr: [u8; 6], message_id: u64 },
+    /// Remove every bond, then answer `message_id`.
+    Clear { message_id: u64 },
     /// Write what is pending to flash, then reset the chip.
     Restart,
 }
 
 #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
 pub(crate) static BOND_OPS: Channel<CriticalSectionRawMutex, BondOp, 4> = Channel::new();
+
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+impl BondOp {
+    /// The command to answer once the op is applied. A restart is answered beforehand.
+    pub(in crate::ble) fn message_id(&self) -> Option<u64> {
+        match *self {
+            BondOp::Remove { message_id, .. } | BondOp::Clear { message_id } => Some(message_id),
+            BondOp::Restart => None,
+        }
+    }
+
+    /// Whether the op ends the connection of the phone with one of these addresses.
+    pub(in crate::ble) fn disconnects(&self, peer: &[[u8; 6]]) -> bool {
+        match self {
+            BondOp::Remove { addr, .. } => peer.contains(addr),
+            BondOp::Clear { .. } | BondOp::Restart => true,
+        }
+    }
+}
+
+/// How long a phone whose bond was just removed stays connected, so the answer to its
+/// command reaches it before the link goes down.
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+pub(in crate::ble) const REMOVAL_RESPONSE_GRACE_MS: u64 = 500;
+
+/// Answers a removal whose phone has no bond.
+#[cfg_attr(not(feature = "hardware"), allow(dead_code))]
+pub(crate) const NO_SUCH_PHONE: &str = "command failed: no such paired phone";
 
 /// The `device_id` of a bonded phone: the same `ble:` + address stamp the
 /// transport puts on every inbound message.
@@ -88,6 +118,23 @@ mod tests {
         assert_eq!(parse_phone_device_id(b"ble:1234567"), None);
         assert_eq!(parse_phone_device_id(b"mqtt:123456"), None);
         assert_eq!(parse_phone_device_id(&[]), None);
+    }
+
+    #[test]
+    fn removing_a_phone_only_disconnects_that_phone() {
+        let (phone, other) = ([1; 6], [2; 6]);
+        let remove = BondOp::Remove {
+            addr: phone,
+            message_id: 7,
+        };
+        assert!(remove.disconnects(&[other, phone]));
+        assert!(!remove.disconnects(&[other, other]));
+        assert_eq!(remove.message_id(), Some(7));
+
+        let clear = BondOp::Clear { message_id: 8 };
+        assert!(clear.disconnects(&[other, other]));
+        assert_eq!(clear.message_id(), Some(8));
+        assert_eq!(BondOp::Restart.message_id(), None);
     }
 
     #[test]

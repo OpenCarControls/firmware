@@ -8,7 +8,7 @@ use crate::channels::{
 use crate::dedupe::is_duplicate_command;
 use crate::proto;
 use crate::routing::send_to;
-use crate::types::{InboundCommand, Transport};
+use crate::types::{InboundCommand, SystemRequest, Transport};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 
@@ -104,8 +104,7 @@ impl Refusal {
 /// What a system command handled here answers: its data on success.
 type SystemAnswer = Result<Option<proto::system_command_result::Result>, Refusal>;
 
-/// Answers a system command handled here (the CAN read-write policy, phone trust) over
-/// BLE.
+/// Answers a system command over BLE.
 async fn send_system_command_response(message_id: u64, answer: SystemAnswer) {
     send_system_command_response_on(Transport::Ble, message_id, answer).await;
 }
@@ -303,19 +302,49 @@ async fn restart_refusal(source_device_id: &[u8]) -> Option<Refusal> {
 
 const VALIDATION_NOT_BONDED: &str = "command rejected: only a bonded phone can be validated";
 
-/// A merely bonded phone can't remove a validated one, or every phone once one is
-/// validated: it could lock the owner out. `None` when removing is allowed (the board
-/// still needs the pairing window open).
+const REMOVAL_NOT_VALIDATED: &str =
+    "command rejected: only a phone validated in this car can remove other phones";
+const REMOVAL_WINDOW_CLOSED: &str =
+    "command rejected: other phones can only be removed while the pairing window is open";
+
+/// Who may remove phones: `target`, or every phone (`None`). A phone can always remove its
+/// own bond, since it only gives up its own access: `source_device_id` is the one the
+/// transport stamped, so it can't pass for another phone. Pairing is Just Works, so a
+/// merely bonded phone doesn't prove it belongs to the owner and can't remove another one.
+/// `None` when the removal is allowed.
 fn phone_removal_refusal(source_device_id: &[u8], target: Option<&[u8]>) -> Option<Refusal> {
-    let protected = match target {
-        Some(device_id) => crate::phone_trust::is_phone_validated(device_id),
-        None => crate::phone_trust::car_has_validated_phone(),
-    };
-    (protected && !crate::phone_trust::is_phone_validated(source_device_id)).then(|| {
-        Refusal::not_validated(
-            "command rejected: only a phone validated in this car can remove a validated phone",
-        )
+    if !source_device_id.is_empty() && target == Some(source_device_id) {
+        return None;
+    }
+    if !crate::phone_trust::is_phone_validated(source_device_id) {
+        return Some(Refusal::not_validated(REMOVAL_NOT_VALIDATED));
+    }
+    (!crate::lifecycle::is_pairing_window_open()).then_some(Refusal {
+        status: proto::CommandStatusCode::RejectedUnavailable,
+        message: REMOVAL_WINDOW_CLOSED,
+        result: None,
     })
+}
+
+/// Hands a system command to the board, which answers a phone management command with
+/// [`answer_system_request`].
+async fn forward_to_board(message_id: u64, action: proto::system_command::Action) {
+    SYSTEM_COMMAND_CHANNEL
+        .sender()
+        .send(SystemRequest {
+            message_id,
+            command: proto::SystemCommand {
+                action: Some(action),
+            },
+        })
+        .await;
+}
+
+/// Answers a phone management command the board took off `SYSTEM_COMMAND_CHANNEL`, once it
+/// has done it, or with why it couldn't.
+pub async fn answer_system_request(message_id: u64, result: Result<(), &'static str>) {
+    let answer = result.map(|()| None).map_err(Refusal::failed);
+    send_system_command_response(message_id, answer).await;
 }
 
 fn paired_phones_answer(source_device_id: &[u8], phones: Vec<Vec<u8>>) -> SystemAnswer {
@@ -662,9 +691,11 @@ pub async fn reset_ble_controller_lease_for_tests() {
 ///     `cancel_firmware_update` → handled here (`firmware_update.rs`), from the phones that
 ///     may restart the device, answered with the progress or a `FirmwareRefusal`; data and
 ///     finish are answered once the board has done them
-///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, unless
-///     they would remove a validated phone and the sender isn't validated (answered with a
-///     `REJECTED_NOT_VALIDATED` response)
+///   - `remove_paired_phone` / `clear_paired_phones` → `SYSTEM_COMMAND_CHANNEL`, answered
+///     by the board (`answer_system_request`). A phone can always remove itself; removing
+///     others needs a validated phone (`REJECTED_NOT_VALIDATED` otherwise) and an open
+///     pairing window (`REJECTED_UNAVAILABLE` otherwise)
+///   - `upsert_paired_phone` → `SYSTEM_COMMAND_CHANNEL`, answered by the board
 /// - `basic_command_bytes` → `BASIC_CMD_CHANNEL` (Transport::Ble)
 /// - `advanced_command_bytes` → `ADVANCED_CMD_CHANNEL` (Transport::Ble)
 ///
@@ -699,12 +730,11 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 // Answered before the board acts: it waits `RESTART_RESPONSE_GRACE` so the
                 // answer reaches the phone before the restart drops the link.
                 send_system_command_response(msg.message_id, Ok(None)).await;
-                SYSTEM_COMMAND_CHANNEL
-                    .sender()
-                    .send(proto::SystemCommand {
-                        action: Some(proto::system_command::Action::RestartCommand(restart)),
-                    })
-                    .await;
+                forward_to_board(
+                    msg.message_id,
+                    proto::system_command::Action::RestartCommand(restart),
+                )
+                .await;
             }
             #[allow(deprecated)]
             Some(proto::system_command::Action::SetCanDebugEnabled(_))
@@ -714,39 +744,32 @@ pub async fn handle_ble_message(msg: proto::AppToDevice) {
                 let answer = paired_phones_answer(&source_device_id, phones);
                 send_system_command_response(msg.message_id, answer).await;
             }
-            Some(proto::system_command::Action::RemovePairedPhone(cmd)) => {
+            Some(proto::system_command::Action::RemovePairedPhone(mut cmd)) => {
+                // Empty: the sending phone itself.
+                if cmd.device_id.is_empty() {
+                    cmd.device_id.clone_from(&source_device_id);
+                }
                 if let Some(refusal) =
                     phone_removal_refusal(&source_device_id, Some(&cmd.device_id))
                 {
                     send_system_command_response(msg.message_id, Err(refusal)).await;
                     return;
                 }
-                SYSTEM_COMMAND_CHANNEL
-                    .sender()
-                    .send(proto::SystemCommand {
-                        action: Some(proto::system_command::Action::RemovePairedPhone(cmd)),
-                    })
-                    .await;
+                forward_to_board(
+                    msg.message_id,
+                    proto::system_command::Action::RemovePairedPhone(cmd),
+                )
+                .await;
             }
-            Some(proto::system_command::Action::ClearPairedPhones(cmd)) => {
+            Some(action @ proto::system_command::Action::ClearPairedPhones(_)) => {
                 if let Some(refusal) = phone_removal_refusal(&source_device_id, None) {
                     send_system_command_response(msg.message_id, Err(refusal)).await;
                     return;
                 }
-                SYSTEM_COMMAND_CHANNEL
-                    .sender()
-                    .send(proto::SystemCommand {
-                        action: Some(proto::system_command::Action::ClearPairedPhones(cmd)),
-                    })
-                    .await;
+                forward_to_board(msg.message_id, action).await;
             }
-            Some(proto::system_command::Action::UpsertPairedPhone(cmd)) => {
-                SYSTEM_COMMAND_CHANNEL
-                    .sender()
-                    .send(proto::SystemCommand {
-                        action: Some(proto::system_command::Action::UpsertPairedPhone(cmd)),
-                    })
-                    .await;
+            Some(action @ proto::system_command::Action::UpsertPairedPhone(_)) => {
+                forward_to_board(msg.message_id, action).await;
             }
             Some(proto::system_command::Action::SetCanReadWriteApproval(cmd)) => {
                 let result = handle_can_read_write_approval(&source_device_id, cmd.approved).await;

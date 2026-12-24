@@ -1,6 +1,6 @@
 //! Phone trust (docs/ble.md, "Phone trust"): vehicle commands need a validated phone, the
 //! validation session (methods, code entry, in-car action, timeouts, cooldown), validations
-//! bound to one car, who can change the approval or remove a validated phone, persistence,
+//! bound to one car, who can change the approval or remove another phone, persistence,
 //! and the command TX class.
 
 use core_interface::{
@@ -634,17 +634,14 @@ fn once_a_phone_is_validated_only_a_validated_phone_changes_the_approval() {
     assert!(approve(OWNER, false).success);
 }
 
+/// Whether the target is validated, and whether the car has a validated phone at all, makes
+/// no difference, nor does an open pairing window.
 #[test]
-fn a_bonded_phone_cant_remove_a_validated_one() {
-    read_write();
-    validate_with_button(OWNER);
-    for action in [
-        Action::RemovePairedPhone(proto::RemovePairedPhoneCommand {
-            device_id: OWNER.to_vec(),
-        }),
-        Action::ClearPairedPhones(proto::ClearPairedPhonesCommand {}),
-    ] {
+fn a_bonded_phone_cant_remove_another_phone() {
+    const THIRD: &[u8] = b"ble:\x11\x12\x13\x14\x15\x16";
+    let refused = |action: Action| {
         let resp = system(STRANGER, action);
+        assert!(!resp.success);
         assert_eq!(
             resp.status_code,
             proto::CommandStatusCode::RejectedNotValidated as i32
@@ -654,20 +651,52 @@ fn a_bonded_phone_cant_remove_a_validated_one() {
                 .try_receive()
                 .is_err()
         );
-    }
-    // Removing an unvalidated phone is up to the board (pairing window).
-    let msg = proto::AppToDevice {
-        message_id: next_message_id(),
-        platform_id: PLATFORM_ID,
-        source_device_id: STRANGER.to_vec(),
-        payload: Some(Payload::SystemCommand(proto::SystemCommand {
-            action: Some(Action::RemovePairedPhone(proto::RemovePairedPhoneCommand {
-                device_id: STRANGER.to_vec(),
-            })),
-        })),
     };
-    embassy_futures::block_on(handle_ble_message(msg));
-    assert!(core_interface::SYSTEM_COMMAND_CHANNEL.try_receive().is_ok());
+    let remove = |device_id: &[u8]| {
+        Action::RemovePairedPhone(proto::RemovePairedPhoneCommand {
+            device_id: device_id.to_vec(),
+        })
+    };
+    for owner_validated in [false, true] {
+        for window_open in [false, true] {
+            read_write();
+            embassy_futures::block_on(add_paired_phone(THIRD));
+            if owner_validated {
+                validate_with_button(OWNER);
+            }
+            core_interface::close_pairing_window();
+            if window_open {
+                core_interface::open_pairing_window_for(60);
+            }
+            refused(remove(OWNER));
+            refused(remove(THIRD));
+            refused(Action::ClearPairedPhones(
+                proto::ClearPairedPhonesCommand {},
+            ));
+        }
+    }
+    core_interface::close_pairing_window();
+}
+
+/// A validation belongs to one car: elsewhere, the phone is only bonded.
+#[test]
+fn a_phone_validated_in_another_car_cant_remove_another_phone() {
+    read_write();
+    validate_with_button(OWNER);
+    revoke_car_identity();
+    identify(CAR_B);
+    core_interface::open_pairing_window_for(60);
+    let resp = system(
+        OWNER,
+        Action::RemovePairedPhone(proto::RemovePairedPhoneCommand {
+            device_id: STRANGER.to_vec(),
+        }),
+    );
+    assert_eq!(
+        resp.status_code,
+        proto::CommandStatusCode::RejectedNotValidated as i32
+    );
+    core_interface::close_pairing_window();
 }
 
 #[test]

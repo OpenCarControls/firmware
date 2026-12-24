@@ -209,8 +209,11 @@ fn send_image(image: &[u8], slot: &mut Vec<u8>) {
 fn restart_requested() -> bool {
     matches!(
         SYSTEM_COMMAND_CHANNEL.try_receive(),
-        Ok(proto::SystemCommand {
-            action: Some(Action::RestartCommand(_))
+        Ok(core_interface::SystemRequest {
+            command: proto::SystemCommand {
+                action: Some(Action::RestartCommand(_))
+            },
+            ..
         })
     )
 }

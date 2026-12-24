@@ -62,7 +62,7 @@ The actual binary entry point. Generated fresh by `xtask` before every build fro
 | `BLE_RX_CHANNEL` | board → core | `AppToDevice` | Raw inbound proto from BLE driver |
 | `BLE_TX_CHANNEL` | core → board | `DeviceToApp` | Responses and system state to the BLE driver; only filled while the link is up |
 | `BLE_STATE_TX` | core → board | `DeviceToApp` | Newest vehicle state for BLE (a `Signal`: one value, overwritten); sent after `BLE_TX_CHANNEL` |
-| `SYSTEM_COMMAND_CHANNEL` | core → board | `SystemCommand` | BLE only; board handles restart (already answered by core, see [BLE](ble.md#restart)) and phone removal (firmware updates reach it as `FirmwareOp`s, see [Firmware updates](ota.md); the CAN read-write commands, `ListPairedPhones` and phone validation are handled in core) |
+| `SYSTEM_COMMAND_CHANNEL` | core → board | `SystemRequest` | BLE only; board handles restart (already answered by core, see [BLE](ble.md#restart)) and phone removal (checked by core, answered once done with `answer_system_request()`, see [BLE](ble.md#removing-phones); firmware updates reach it as `FirmwareOp`s, see [Firmware updates](ota.md); the CAN read-write commands, `ListPairedPhones` and phone validation are handled in core) |
 | `BASIC_CMD_CHANNEL` | core → vehicle | `InboundCommand` | From BLE and the secure channel |
 | `ADVANCED_CMD_CHANNEL` | core → vehicle | `InboundCommand` | From BLE and the secure channel |
 | `CMD_RESP_CHANNEL` | vehicle → core | `(Transport, CommandResponse)` | Transport tag routes response back |

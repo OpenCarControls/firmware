@@ -29,6 +29,15 @@ pub struct InboundCommand {
     pub authorization: Option<crate::can_tx::CommandAuthorization>,
 }
 
+/// A system command the dispatcher let through, for the board to act on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemRequest {
+    /// Original `message_id` from `AppToDevice`. The board answers a phone management
+    /// command with it once done (`answer_system_request`); a restart is answered already.
+    pub message_id: u64,
+    pub command: crate::proto::SystemCommand,
+}
+
 /// A CAN frame received from or to be sent on a CAN bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanFrame {
