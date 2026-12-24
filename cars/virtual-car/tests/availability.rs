@@ -76,6 +76,10 @@ fn the_door_lock_is_unavailable_while_the_simulated_car_drives() {
 
     embassy_futures::block_on(async { CAR_STATE.lock().await.is_driving = Some(true) });
     assert_eq!(door_lock(), CommandAvailabilityState::Unavailable as i32);
+    assert_eq!(
+        command_availability().unwrap().basic_unavailable_reasons[&DOOR_LOCK_COMMAND_ID],
+        "The car is driving."
+    );
     // The advanced command has no requirement.
     assert_eq!(
         command_availability().unwrap().advanced[&TOGGLE_CUSTOM_STATE1_COMMAND_ID],

@@ -2,19 +2,20 @@
 //! what a relay session is sent and how often, and what a broker reconnect does.
 
 use core_interface::{
-    BLE_TX_CHANNEL, CommandKind, Initiator, InitiatorSession, RELAY_ACTIVITY_WINDOW_MS,
-    RELAY_IDLE_STATE_INTERVAL_MS, RELAY_MIN_STATE_INTERVAL_MS, RELAY_SYSTEM_STATE_REPEAT_MS,
-    RelayConnection, Transport, VehicleStatePayload, add_paired_phone, approve_can_read_write,
-    clear_paired_phones, confirm_car_fingerprint, confirm_car_identity, device_identity,
-    device_key_id, handle_ble_message, init, proto, publish_single_state, relay_client_id,
-    relay_client_key_id_from_topic, relay_connect, relay_disconnect, relay_receive_frame,
-    relay_session_count, relay_subscribe_filter, relay_try_next_frame,
-    report_command_availability_at, reset_can_access_for_tests, reset_client_keys_for_tests,
-    reset_command_availability_for_tests, reset_device_identity_for_tests, reset_lan_for_tests,
-    reset_latest_ble_state_for_tests, reset_phone_trust_for_tests,
-    reset_phone_validation_for_tests, reset_relay_for_tests, reset_secure_channel_for_tests,
-    restore_device_identity, revoke_car_identity, route_single_response,
-    set_can_dev_write_unlocked, set_can_read_only, set_random_source, validate_phone_for_tests,
+    Availability, BLE_TX_CHANNEL, CommandKind, Initiator, InitiatorSession,
+    RELAY_ACTIVITY_WINDOW_MS, RELAY_IDLE_STATE_INTERVAL_MS, RELAY_MIN_STATE_INTERVAL_MS,
+    RELAY_SYSTEM_STATE_REPEAT_MS, RelayConnection, Transport, VehicleStatePayload,
+    add_paired_phone, approve_can_read_write, clear_paired_phones, confirm_car_fingerprint,
+    confirm_car_identity, device_identity, device_key_id, handle_ble_message, init, proto,
+    publish_single_state, relay_client_id, relay_client_key_id_from_topic, relay_connect,
+    relay_disconnect, relay_receive_frame, relay_session_count, relay_subscribe_filter,
+    relay_try_next_frame, report_command_availability_at, reset_can_access_for_tests,
+    reset_client_keys_for_tests, reset_command_availability_for_tests,
+    reset_device_identity_for_tests, reset_lan_for_tests, reset_latest_ble_state_for_tests,
+    reset_phone_trust_for_tests, reset_phone_validation_for_tests, reset_relay_for_tests,
+    reset_secure_channel_for_tests, restore_device_identity, revoke_car_identity,
+    route_single_response, set_can_dev_write_unlocked, set_can_read_only, set_random_source,
+    validate_phone_for_tests,
 };
 use embassy_time::Instant;
 use prost::Message as _;
@@ -240,8 +241,8 @@ fn vehicle_states(msgs: &[proto::DeviceToApp]) -> Vec<proto::VehicleState> {
 }
 
 fn report_available(at: u64) {
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], at);
-    report_command_availability_at(CommandKind::Advanced, &[(2, State::Available)], at);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], at);
+    report_command_availability_at(CommandKind::Advanced, &[(2, Availability::Available)], at);
 }
 
 fn publish_state(basic: u8, at: u64) {
