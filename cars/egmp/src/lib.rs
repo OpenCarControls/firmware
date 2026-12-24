@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod can;
+mod charge_limits;
 mod cluster_code;
 pub mod commands;
 mod identity;
@@ -16,6 +17,7 @@ use core_interface::{
     ADVANCED_CMD_CHANNEL, BASIC_CMD_CHANNEL, CMD_RESP_CHANNEL, VEHICLE_STATE_CHANNEL,
     VehicleStatePayload,
 };
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
@@ -298,15 +300,46 @@ pub fn encode_state(state: &EgmpCarState) -> VehicleStatePayload {
 #[embassy_executor::task]
 pub async fn handle_basic_commands_task() {
     loop {
-        let inbound = BASIC_CMD_CHANNEL.receiver().receive().await;
-        let result = process_basic_command(inbound.bytes.as_slice()).await;
-        core_interface::respond_to_command(inbound.transport, inbound.message_id, result).await;
+        let ((transport, message_id), result) = match select(
+            BASIC_CMD_CHANNEL.receiver().receive(),
+            charge_limits::OUTCOMES.receive(),
+        )
+        .await
+        {
+            Either::First(inbound) => {
+                let reply = (inbound.transport, inbound.message_id);
+                match process_basic_command(&inbound.bytes, inbound.authorization, reply).await {
+                    Ok(Progress::Started) => continue,
+                    Ok(Progress::Done) => (reply, Ok(())),
+                    Err(error) => (reply, Err(error)),
+                }
+            }
+            Either::Second((reply, result)) => {
+                (reply, result.map_err(core_interface::CommandError::Failed))
+            }
+        };
+        core_interface::respond_to_command(transport, message_id, result).await;
     }
 }
 
+/// How far an accepted command got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Done: answer it now.
+    Done,
+    /// The car still has to take it: the answer comes later, so other commands don't wait.
+    Started,
+}
+
 /// Decodes a basic command, checks its requirements (`commands::basic_requirements`) and only
-/// then runs it.
-pub async fn process_basic_command(bytes: &[u8]) -> Result<(), core_interface::CommandError> {
+/// then runs it. `authorization` is the one the command came with: `None` (no validated phone)
+/// can't send the command's frames, so the command fails. `reply` is where the answer of a
+/// command that takes time goes.
+pub async fn process_basic_command(
+    bytes: &[u8],
+    authorization: Option<core_interface::CommandAuthorization>,
+    reply: (core_interface::Transport, u64),
+) -> Result<Progress, core_interface::CommandError> {
     use core_interface::CommandError;
     let cmd = proto::BasicCommand::decode(bytes)
         .map_err(|_| CommandError::Failed("Failed to decode BasicCommand"))?;
@@ -331,6 +364,32 @@ pub async fn process_basic_command(bytes: &[u8]) -> Result<(), core_interface::C
         }
         proto::basic_command::Action::WindowCommand(_) => {
             Err(CommandError::Failed("Not implemented"))
+        }
+        proto::basic_command::Action::ChargeLimitCommand(command) => {
+            let authorization = authorization.ok_or(CommandError::Failed(
+                "command rejected: no validated phone sent it",
+            ))?;
+            let limit = charge_limits::Limit::from_charger_type(command.charger_type())
+                .ok_or(CommandError::Failed("Unknown charger type"))?;
+            let current = {
+                let state = CAR_STATE.lock().await;
+                match limit {
+                    charge_limits::Limit::Ac => state.ac_charge_limit_percent,
+                    charge_limits::Limit::Dc => state.dc_charge_limit_percent,
+                }
+            };
+            if current == Some(command.limit_percent) && !charge_limits::is_running() {
+                return Ok(Progress::Done);
+            }
+            // The frames are sent from the CAN RX path, which also sees the car's answer.
+            charge_limits::request(charge_limits::Change {
+                limit,
+                percent: command.limit_percent,
+                reply,
+                authorization,
+            })
+            .map_err(CommandError::Failed)?;
+            Ok(Progress::Started)
         }
     }
 }
@@ -472,6 +531,7 @@ async fn wait_for_state_change_or_heartbeat() -> bool {
     let deadline = Instant::now() + STATE_HEARTBEAT_INTERVAL;
     loop {
         commands::report_availability().await;
+        charge_limits::give_up_if_silent();
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::MIN {
             return true;
