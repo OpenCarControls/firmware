@@ -77,8 +77,8 @@ pub async fn system_command_task() {
     core_interface::prune_phone_validations().await;
 
     loop {
-        let cmd = SYSTEM_COMMAND_CHANNEL.receiver().receive().await;
-        match cmd.action {
+        let request = SYSTEM_COMMAND_CHANNEL.receiver().receive().await;
+        match request.command.action {
             Some(core_interface::proto::system_command::Action::RestartCommand(_)) => {
                 // The dispatcher has answered already: give the answer time to reach the
                 // app before the process goes away.
@@ -86,11 +86,8 @@ pub async fn system_command_task() {
                 embassy_time::Timer::after(core_interface::RESTART_RESPONSE_GRACE).await;
                 restart::flush_and_restart();
             }
+            // The dispatcher has checked who sends a removal, and the pairing window.
             Some(core_interface::proto::system_command::Action::RemovePairedPhone(req)) => {
-                if !core_interface::is_pairing_window_open() {
-                    log::warn!("SYSTEM: remove paired phone denied, pairing window is closed");
-                    continue;
-                }
                 let removed = core_interface::remove_paired_phone(&req.device_id).await;
                 if removed {
                     ble::persist_paired_phones().await;
@@ -100,12 +97,12 @@ pub async fn system_command_task() {
                     removed,
                     req.device_id.len(),
                 );
+                let result = removed
+                    .then_some(())
+                    .ok_or("command failed: no such paired phone");
+                core_interface::answer_system_request(request.message_id, result).await;
             }
             Some(core_interface::proto::system_command::Action::ClearPairedPhones(_)) => {
-                if !core_interface::is_pairing_window_open() {
-                    log::warn!("SYSTEM: clear paired phones denied, pairing window is closed");
-                    continue;
-                }
                 let removed = core_interface::clear_paired_phones().await;
                 if removed > 0 {
                     ble::persist_paired_phones().await;
@@ -114,21 +111,23 @@ pub async fn system_command_task() {
                     "SYSTEM: clear paired phones requested, removed={} (PC runtime)",
                     removed
                 );
+                core_interface::answer_system_request(request.message_id, Ok(())).await;
             }
             Some(core_interface::proto::system_command::Action::UpsertPairedPhone(req)) => {
-                if !core_interface::is_pairing_window_open() {
-                    log::warn!("SYSTEM: add paired phone denied, pairing window is closed");
-                    continue;
-                }
-                let added = core_interface::add_paired_phone(&req.device_id).await;
-                if added {
+                let result = if !core_interface::is_pairing_window_open() {
+                    Err("command rejected: the pairing window is closed")
+                } else if core_interface::add_paired_phone(&req.device_id).await {
                     ble::persist_paired_phones().await;
-                }
+                    Ok(())
+                } else {
+                    Err("command failed: the phone can't be added")
+                };
                 log::debug!(
-                    "SYSTEM: upsert paired phone requested, accepted={}, device_id_len={}",
-                    added,
+                    "SYSTEM: upsert paired phone requested, result={:?}, device_id_len={}",
+                    result,
                     req.device_id.len()
                 );
+                core_interface::answer_system_request(request.message_id, result).await;
             }
             #[allow(deprecated)]
             Some(core_interface::proto::system_command::Action::SetCanDebugEnabled(_)) => {

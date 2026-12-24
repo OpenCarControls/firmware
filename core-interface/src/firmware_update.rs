@@ -501,10 +501,13 @@ pub async fn firmware_op_done(op: &FirmwareOp, result: Result<(), FirmwareOpErro
     crate::dispatch::answer_firmware_command(ticket.message_id, answer).await;
     if activated {
         crate::channels::SYSTEM_COMMAND_CHANNEL
-            .send(proto::SystemCommand {
-                action: Some(proto::system_command::Action::RestartCommand(
-                    proto::RestartCommand {},
-                )),
+            .send(crate::types::SystemRequest {
+                message_id: ticket.message_id,
+                command: proto::SystemCommand {
+                    action: Some(proto::system_command::Action::RestartCommand(
+                        proto::RestartCommand {},
+                    )),
+                },
             })
             .await;
     }

@@ -1,6 +1,6 @@
 use crate::can_tx::CanTxFrame;
 use crate::proto;
-use crate::types::{CanFrame, InboundCommand, Transport, VehicleStatePayload};
+use crate::types::{CanFrame, InboundCommand, SystemRequest, Transport, VehicleStatePayload};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -17,8 +17,8 @@ pub static BLE_RX_CHANNEL: Channel<CriticalSectionRawMutex, proto::AppToDevice, 
 /// overwrites the previous one, so state never queues up behind (or pushes out) a
 /// response. Drivers send `BLE_TX_CHANNEL` first.
 pub static BLE_STATE_TX: Signal<CriticalSectionRawMutex, proto::DeviceToApp> = Signal::new();
-/// Decoded system commands (restart, etc.) for the board to act on.
-pub static SYSTEM_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, proto::SystemCommand, 1> =
+/// System commands (restart, phone management) for the board to act on.
+pub static SYSTEM_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, SystemRequest, 1> =
     Channel::new();
 /// How long a board waits after taking a `RestartCommand` off [`SYSTEM_COMMAND_CHANNEL`]
 /// before it restarts. The dispatcher has already queued the command's response, and this

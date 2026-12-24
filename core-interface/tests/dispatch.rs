@@ -121,7 +121,7 @@ fn ble_system_command_goes_to_system_channel() {
         .try_receive()
         .expect("SystemCommand not forwarded");
     assert!(matches!(
-        received.action,
+        received.command.action,
         Some(proto::system_command::Action::RestartCommand(_))
     ));
     assert!(BASIC_CMD_CHANNEL.try_receive().is_err());
@@ -302,7 +302,10 @@ fn ble_restart_command_still_forwarded_to_system_channel_when_debug_available() 
     let received = SYSTEM_COMMAND_CHANNEL
         .try_receive()
         .expect("RestartCommand not in SYSTEM_COMMAND_CHANNEL");
-    assert!(matches!(received.action, Some(Action::RestartCommand(_))));
+    assert!(matches!(
+        received.command.action,
+        Some(Action::RestartCommand(_))
+    ));
 }
 
 #[test]
@@ -402,65 +405,110 @@ fn ble_list_paired_phones_is_answered_with_the_trust_of_each_phone() {
     }
 }
 
-#[test]
-fn ble_remove_paired_phone_forwarded_to_system_channel() {
-    setup();
-    let msg = ble_msg(
+/// Sends a phone management command from `source`.
+fn manage_phones(source: &[u8], action: Action) {
+    reset_recent_commands_for_tests();
+    let msg = ble_msg_with_source(
         PLATFORM_ID,
+        source.to_vec(),
         Some(Payload::SystemCommand(SystemCommand {
-            action: Some(Action::RemovePairedPhone(RemovePairedPhoneCommand {
-                device_id: vec![1, 2, 3, 4],
-            })),
+            action: Some(action),
         })),
     );
     embassy_futures::block_on(handle_ble_message(msg));
-    let received = SYSTEM_COMMAND_CHANNEL
-        .try_receive()
-        .expect("RemovePairedPhone not in SYSTEM_COMMAND_CHANNEL");
-    assert!(matches!(
-        received.action,
-        Some(Action::RemovePairedPhone(_))
-    ));
+}
+
+fn remove(device_id: &[u8]) -> Action {
+    Action::RemovePairedPhone(RemovePairedPhoneCommand {
+        device_id: device_id.to_vec(),
+    })
+}
+
+/// The board gets the command with its `message_id`, and only its answer reaches the phone.
+#[test]
+fn ble_phone_management_is_answered_once_the_board_is_done() {
+    setup();
+    allow_read_write();
+    core_interface::open_pairing_window_for(60);
+    let actions = [
+        remove(VALIDATED_PHONES[1]),
+        Action::ClearPairedPhones(ClearPairedPhonesCommand {}),
+        Action::UpsertPairedPhone(UpsertPairedPhoneCommand {
+            device_id: vec![9, 8, 7, 6],
+        }),
+    ];
+    for action in actions {
+        for result in [Ok(()), Err("command failed: flash")] {
+            manage_phones(VALIDATED_PHONES[0], action.clone());
+            assert!(BLE_TX_CHANNEL.try_receive().is_err(), "not answered yet");
+            let request = SYSTEM_COMMAND_CHANNEL
+                .try_receive()
+                .expect("not in SYSTEM_COMMAND_CHANNEL");
+            assert_eq!(request.message_id, MSG_ID);
+            assert_eq!(request.command.action, Some(action.clone()));
+
+            embassy_futures::block_on(core_interface::answer_system_request(
+                request.message_id,
+                result,
+            ));
+            let resp = take_ble_response();
+            assert_eq!(resp.message_id, MSG_ID);
+            assert_eq!(resp.success, result.is_ok());
+            assert_eq!(resp.error_message, result.err().unwrap_or_default());
+            let status = match result {
+                Ok(()) => proto::CommandStatusCode::Ok,
+                Err(_) => proto::CommandStatusCode::Failed,
+            };
+            assert_eq!(resp.status_code, status as i32);
+        }
+    }
+    core_interface::close_pairing_window();
 }
 
 #[test]
-fn ble_clear_paired_phones_forwarded_to_system_channel() {
+fn ble_removing_other_phones_is_refused_while_the_pairing_window_is_closed() {
     setup();
-    let msg = ble_msg(
-        PLATFORM_ID,
-        Some(Payload::SystemCommand(SystemCommand {
-            action: Some(Action::ClearPairedPhones(ClearPairedPhonesCommand {})),
-        })),
-    );
-    embassy_futures::block_on(handle_ble_message(msg));
-    let received = SYSTEM_COMMAND_CHANNEL
-        .try_receive()
-        .expect("ClearPairedPhones not in SYSTEM_COMMAND_CHANNEL");
-    assert!(matches!(
-        received.action,
-        Some(Action::ClearPairedPhones(_))
-    ));
+    allow_read_write();
+    core_interface::close_pairing_window();
+    for action in [
+        remove(VALIDATED_PHONES[1]),
+        Action::ClearPairedPhones(ClearPairedPhonesCommand {}),
+    ] {
+        manage_phones(VALIDATED_PHONES[0], action);
+        let resp = take_ble_response();
+        assert!(!resp.success);
+        assert_eq!(
+            resp.status_code,
+            proto::CommandStatusCode::RejectedUnavailable as i32
+        );
+        assert!(SYSTEM_COMMAND_CHANNEL.try_receive().is_err());
+    }
 }
 
 #[test]
-fn ble_upsert_paired_phone_forwarded_to_system_channel() {
+fn ble_a_phone_removes_itself_without_validation_or_pairing_window() {
     setup();
-    let msg = ble_msg(
-        PLATFORM_ID,
-        Some(Payload::SystemCommand(SystemCommand {
-            action: Some(Action::UpsertPairedPhone(UpsertPairedPhoneCommand {
-                device_id: vec![9, 8, 7, 6],
-            })),
-        })),
+    core_interface::close_pairing_window();
+    embassy_futures::block_on(core_interface::add_paired_phone(BONDED_PHONE));
+    // Named by its ID, or left empty: the device takes the connection's phone.
+    for device_id in [BONDED_PHONE, &[]] {
+        manage_phones(BONDED_PHONE, remove(device_id));
+        let request = SYSTEM_COMMAND_CHANNEL.try_receive().expect("not forwarded");
+        assert_eq!(request.command.action, Some(remove(BONDED_PHONE)));
+    }
+}
+
+#[test]
+fn ble_a_removal_without_a_known_sender_is_refused() {
+    setup();
+    core_interface::open_pairing_window_for(60);
+    manage_phones(&[], remove(&[]));
+    assert_eq!(
+        take_ble_response().status_code,
+        proto::CommandStatusCode::RejectedNotValidated as i32
     );
-    embassy_futures::block_on(handle_ble_message(msg));
-    let received = SYSTEM_COMMAND_CHANNEL
-        .try_receive()
-        .expect("UpsertPairedPhone not in SYSTEM_COMMAND_CHANNEL");
-    assert!(matches!(
-        received.action,
-        Some(Action::UpsertPairedPhone(_))
-    ));
+    assert!(SYSTEM_COMMAND_CHANNEL.try_receive().is_err());
+    core_interface::close_pairing_window();
 }
 
 // ── Duplicate commands ────────────────────────────────────────────────────────

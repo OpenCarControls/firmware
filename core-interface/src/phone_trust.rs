@@ -70,7 +70,7 @@ pub fn is_phone_validated(device_id: &[u8]) -> bool {
 }
 
 /// `true` while a bonded phone is validated for the car identified now. Then only a
-/// validated phone can change the approval or remove a validated phone.
+/// validated phone can change the approval or restart the device.
 pub fn car_has_validated_phone() -> bool {
     let Some(car) = crate::can_access::identified_car() else {
         return false;

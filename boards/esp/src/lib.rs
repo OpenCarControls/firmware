@@ -52,14 +52,6 @@ mod hardware {
 
     use core_interface::SYSTEM_COMMAND_CHANNEL;
 
-    fn pairing_window_open_or_warn(op_name: &str) -> bool {
-        let open = core_interface::is_pairing_window_open();
-        if !open {
-            log::warn!("SYSTEM: {} denied, pairing window is closed", op_name);
-        }
-        open
-    }
-
     /// Spawns all `core-interface` protocol tasks on the provided Embassy executor.
     /// Called once from the generated `main.rs` entry point running on Core 0.
     /// Hardware-specific tasks (BLE transport, CAN loops, MQTT driver) are spawned
@@ -87,8 +79,9 @@ mod hardware {
     pub async fn system_command_task() {
         // TODO: This should be moved to core-interface and the ESP should just implement it as a trait.
         loop {
-            let cmd = SYSTEM_COMMAND_CHANNEL.receiver().receive().await;
-            match cmd.action {
+            let request = SYSTEM_COMMAND_CHANNEL.receiver().receive().await;
+            let message_id = request.message_id;
+            match request.command.action {
                 Some(core_interface::proto::system_command::Action::RestartCommand(_)) => {
                     // The dispatcher has answered already: give the answer time to reach
                     // the phone, then let the BLE task, which owns the flash, finish its
@@ -99,26 +92,26 @@ mod hardware {
                         .send(ble::bond_ops::BondOp::Restart)
                         .await;
                 }
+                // The dispatcher has checked who sends a removal, and the pairing window.
                 Some(core_interface::proto::system_command::Action::RemovePairedPhone(req)) => {
-                    if !pairing_window_open_or_warn("remove paired phone") {
-                        continue;
-                    }
                     let Some(addr) = ble::bond_ops::parse_phone_device_id(&req.device_id) else {
                         log::warn!("SYSTEM: remove paired phone: not a BLE device id");
+                        core_interface::answer_system_request(
+                            message_id,
+                            Err(ble::bond_ops::NO_SUCH_PHONE),
+                        )
+                        .await;
                         continue;
                     };
-                    // The BLE task removes the bond and then the registry entry.
+                    // The BLE task removes the bond and the registry entry, then answers.
                     ble::bond_ops::BOND_OPS
-                        .send(ble::bond_ops::BondOp::Remove(addr))
+                        .send(ble::bond_ops::BondOp::Remove { addr, message_id })
                         .await;
                     log::info!("SYSTEM: remove paired phone queued");
                 }
                 Some(core_interface::proto::system_command::Action::ClearPairedPhones(_)) => {
-                    if !pairing_window_open_or_warn("clear paired phones") {
-                        continue;
-                    }
                     ble::bond_ops::BOND_OPS
-                        .send(ble::bond_ops::BondOp::Clear)
+                        .send(ble::bond_ops::BondOp::Clear { message_id })
                         .await;
                     log::info!("SYSTEM: clear paired phones queued");
                 }
@@ -126,9 +119,14 @@ mod hardware {
                     // Phones enter the registry by bonding, never by command: a registry
                     // entry without a bond would list a phone that cannot connect.
                     log::warn!(
-                        "SYSTEM: upsert paired phone ignored on ESP, device_id_len={}",
+                        "SYSTEM: upsert paired phone refused on ESP, device_id_len={}",
                         req.device_id.len(),
                     );
+                    core_interface::answer_system_request(
+                        message_id,
+                        Err("command rejected: a phone is only added by pairing"),
+                    )
+                    .await;
                 }
                 #[allow(deprecated)]
                 Some(core_interface::proto::system_command::Action::SetCanDebugEnabled(_))

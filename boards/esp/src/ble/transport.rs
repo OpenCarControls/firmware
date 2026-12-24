@@ -72,7 +72,8 @@ mod hardware {
     use bt_hci::controller::ControllerCmdSync;
 
     use crate::ble::bond_ops::{
-        BOND_OPS, BondOp, has_room_for_bond, is_broken_bond_disconnect, phone_device_id,
+        BOND_OPS, BondOp, NO_SUCH_PHONE, REMOVAL_RESPONSE_GRACE_MS, has_room_for_bond,
+        is_broken_bond_disconnect, phone_device_id,
     };
     use crate::ble::firmware_slots::{BoardFlash, FirmwareSlots};
     use crate::ble::power_cycle::{PowerCycleReset, count_boot};
@@ -392,7 +393,8 @@ mod hardware {
             async {
                 loop {
                     while let Ok(op) = BOND_OPS.try_receive() {
-                        apply_bond_op(op, &stack, &mut bond_store).await;
+                        // The phone that asked has left: nobody to answer.
+                        let _ = apply_bond_op(op, &stack, &mut bond_store).await;
                     }
                     if short_boot.is_due() {
                         short_boot.clear(&mut bond_store).await;
@@ -691,13 +693,14 @@ mod hardware {
 
     // ─── Bond removal ─────────────────────────────────────────────────────────────
 
-    /// Remove one bond everywhere it lives: the stack, flash, the controller lists
-    /// and the paired-phone registry. Returns whether a bond was found.
+    /// Remove one bond everywhere it lives: the stack, flash, the paired-phone registry
+    /// and the controller lists.
     async fn revoke_bond<C, P, S>(
         stack: &Stack<'_, C, P>,
         bond_store: &mut BondStore<'_, S>,
         bond: &BondInformation,
-    ) where
+    ) -> Result<(), ()>
+    where
         C: Controller
             + ControllerCmdSync<LeRemoveDeviceFromFilterAcceptList>
             + ControllerCmdSync<LeRemoveDeviceFromResolvingList>
@@ -705,10 +708,29 @@ mod hardware {
         P: PacketPool,
         S: NorFlash + MultiwriteNorFlash,
     {
-        let _ = stack.remove_bond_information(bond.identity);
-        let _ = bond_store.remove_bond(&bond.identity.bd_addr).await;
+        let result = forget_bond(stack, bond_store, bond).await;
         remove_bond_from_controller(stack, bond).await;
+        result
+    }
+
+    /// The part of [`revoke_bond`] that must not be left half done. It never yields (the
+    /// flash writes are synchronous), so the phone hanging up, which drops the connection's
+    /// tasks, can't interrupt it. The controller lists can wait: they are rebuilt from the
+    /// stack's bonds before every advertise cycle.
+    async fn forget_bond<C, P, S>(
+        stack: &Stack<'_, C, P>,
+        bond_store: &mut BondStore<'_, S>,
+        bond: &BondInformation,
+    ) -> Result<(), ()>
+    where
+        C: Controller,
+        P: PacketPool,
+        S: NorFlash + MultiwriteNorFlash,
+    {
+        let _ = stack.remove_bond_information(bond.identity);
+        let result = bond_store.remove_bond(&bond.identity.bd_addr).await;
         core_interface::remove_paired_phone(&phone_device_id(&bond.identity.bd_addr.0)).await;
+        result
     }
 
     /// Writes what `core-interface` still has to store, then resets the chip. Called from
@@ -738,14 +760,15 @@ mod hardware {
         esp_hal::system::software_reset()
     }
 
-    /// Apply a queued `RemovePairedPhone` / `ClearPairedPhones`, or restart. Only called
-    /// while no connection is active; a live connection handles its own ops in
-    /// `gatt_event_task`.
+    /// Apply a queued `RemovePairedPhone` / `ClearPairedPhones`, or restart: from the
+    /// advertise loop, or from `gatt_event_task` during a connection, which also answers
+    /// the phone. Returns why a removal failed.
     async fn apply_bond_op<C, P, S>(
         op: BondOp,
         stack: &Stack<'_, C, P>,
         bond_store: &mut BondStore<'_, S>,
-    ) where
+    ) -> Result<(), &'static str>
+    where
         C: Controller
             + ControllerCmdSync<LeRemoveDeviceFromFilterAcceptList>
             + ControllerCmdSync<LeRemoveDeviceFromResolvingList>
@@ -753,19 +776,30 @@ mod hardware {
         P: PacketPool,
         S: NorFlash + MultiwriteNorFlash,
     {
+        const NOT_ERASED: &str = "command failed: the bond couldn't be erased from flash";
         let bonds = stack.get_bond_information();
         match op {
-            BondOp::Remove(addr) => {
-                for bond in bonds.iter().filter(|b| b.identity.bd_addr.0 == addr) {
-                    revoke_bond(stack, bond_store, bond).await;
-                    log::info!("BLE: revoked bond for {:02X?}", addr);
-                }
+            BondOp::Remove { addr, .. } => {
+                let Some(bond) = bonds.iter().find(|b| b.identity.bd_addr.0 == addr) else {
+                    log::warn!("BLE: no bond to revoke for {:02X?}", addr);
+                    return Err(NO_SUCH_PHONE);
+                };
+                let result = revoke_bond(stack, bond_store, bond).await;
+                log::info!("BLE: revoked bond for {:02X?}", addr);
+                result.map_err(|()| NOT_ERASED)
             }
-            BondOp::Clear => {
+            BondOp::Clear { .. } => {
+                let mut result = Ok(());
                 for bond in bonds.iter() {
-                    revoke_bond(stack, bond_store, bond).await;
+                    if forget_bond(stack, bond_store, bond).await.is_err() {
+                        result = Err(NOT_ERASED);
+                    }
+                }
+                for bond in bonds.iter() {
+                    remove_bond_from_controller(stack, bond).await;
                 }
                 log::info!("BLE: revoked all {} bond(s)", bonds.len());
+                result
             }
             BondOp::Restart => flush_and_restart(bond_store).await,
         }
@@ -935,12 +969,17 @@ mod hardware {
                         // supervision timeout. Applying the op never returns.
                         conn.raw().disconnect();
                     }
-                    apply_bond_op(op, stack, bond_store).await;
-                    let hits_peer = match op {
-                        BondOp::Clear | BondOp::Restart => true,
-                        BondOp::Remove(addr) => addr == peer_bd_addr.0 || addr == source_addr.0,
-                    };
-                    if hits_peer {
+                    let result = apply_bond_op(op, stack, bond_store).await;
+                    if let Some(message_id) = op.message_id() {
+                        core_interface::answer_system_request(message_id, result).await;
+                    }
+                    if op.disconnects(&[peer_bd_addr.0, source_addr.0]) {
+                        // `ble_tx_notify_task` sends the answer meanwhile. Nothing more the
+                        // phone writes is read.
+                        embassy_time::Timer::after(embassy_time::Duration::from_millis(
+                            REMOVAL_RESPONSE_GRACE_MS,
+                        ))
+                        .await;
                         log::info!("BLE: disconnecting peer whose bond was revoked");
                         conn.raw().disconnect();
                         break;
@@ -962,7 +1001,7 @@ mod hardware {
                         if let Some(known_bond) =
                             bonds.iter().find(|b| b.identity.bd_addr == peer_bd_addr)
                         {
-                            revoke_bond(stack, bond_store, known_bond).await;
+                            let _ = revoke_bond(stack, bond_store, known_bond).await;
                             log::info!(
                                 "BLE: wiped broken bond for {:02X?} (auto-heal)",
                                 peer_bd_addr.raw()
@@ -998,7 +1037,7 @@ mod hardware {
                         // Backstop for the check at connect time.
                         if stack.get_bond_information().len() > max_bonded_phones as usize {
                             log::warn!("BLE: max_bonded_phones exceeded — revoking new bond");
-                            revoke_bond(stack, bond_store, &bond_info).await;
+                            let _ = revoke_bond(stack, bond_store, &bond_info).await;
                             conn.raw().disconnect();
                             break;
                         }
