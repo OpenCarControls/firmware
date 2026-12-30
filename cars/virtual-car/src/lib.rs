@@ -423,7 +423,7 @@ pub const DOOR_LOCK_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// What the door lock command needs. Locking while the simulated car drives is refused so
 /// that the app's greyed-out buttons and rejection messages can be tried without a car: start
-/// the simulation (it drives for ≈75 s of every ≈100 s cycle).
+/// the simulation (it drives for ≈65 s of every ≈100 s cycle).
 fn door_lock_requirements(state: &VirtualCarState) -> CommandRequirements {
     CommandRequirements::new(Duration::from_secs(1))
         .require(Requirement::new(
