@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(frame.frame().id, standard_id(0x4C5));
         assert_eq!(
             frame.frame().data,
-            [0xFF, 0xFF, 0x3F, 0xFF, 0xA0, 0xFF, 0xFF, 0xFF]
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xA0, 0xFF, 0xFF, 0xFF]
         );
         assert!(
             crate::charge_limits::OUTCOMES.try_receive().is_err(),

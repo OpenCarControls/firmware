@@ -30,12 +30,13 @@ const FRAMES_PER_STEP: u8 = 3;
 const BURST_FRAMES: u8 = FRAMES_PER_STEP * 2;
 /// Between two frames of a burst.
 const BURST_PERIOD: Duration = Duration::from_millis(40);
-/// How long the car has to report the new limit after a burst, and hold it. In the EV6 logs a
-/// change made on the screen showed about 3 s later.
+/// How long the car has to report the new limit after a burst, and hold it. In the EV6 logs it
+/// shows within about 0.6 s of the first request; the rest is margin.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the new limit has to stay: on an Ioniq 5 it once went back at the end of the burst.
+/// How long the new limit has to stay. CHARGE_LIMITS comes every 0.6 s, so one report alone
+/// never counts as a success. No log shows a limit going back by itself: this is a precaution.
 const HOLD: Duration = Duration::from_secs(1);
-/// Bursts sent again after the first. The app waits 15 s for the answer.
+/// Bursts sent again after the first: in an Ioniq 5 log the car ignored two requests. The app waits 15 s for the answer.
 const MAX_RETRIES: u8 = 1;
 /// A change that saw no frame for this long is given up: the bus went silent.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(7);
@@ -71,9 +72,9 @@ pub(crate) fn is_valid_percent(percent: u32) -> bool {
 }
 
 /// The request for a new limit: 0.5 % steps in the limit's byte, `FF` (no change) in the
-/// other's.
+/// other's and everywhere else, as an EV6's head unit sends it.
 fn request_data(limit: Limit, percent: u32) -> [u8; 8] {
-    let mut data = [0xFF, 0xFF, 0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    let mut data = [0xFF; 8];
     let byte = match limit {
         Limit::Ac => 4,
         Limit::Dc => 5,
@@ -388,7 +389,7 @@ mod tests {
         let mut s = Session::new();
         s.request(change(Limit::Ac, 80, 1), at(0)).unwrap();
         let (frames, _) = run(&mut s, 0..1_000, (90, 100));
-        let set = [FF, FF, 0x3F, FF, 0xA0, FF, FF, FF];
+        let set = [FF, FF, FF, FF, 0xA0, FF, FF, FF];
         let release = [FF; 8];
         assert_eq!(
             frames,
@@ -403,15 +404,28 @@ mod tests {
         );
     }
 
+    /// Requests from log_30, limits changed on the EV6's screen.
+    #[test]
+    fn a_request_is_the_ev6_head_units_own() {
+        assert_eq!(
+            request_data(Limit::Ac, 80),
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xA0, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(
+            request_data(Limit::Dc, 90),
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB4, 0xFF, 0xFF]
+        );
+    }
+
     #[test]
     fn each_limit_has_its_own_byte_and_leaves_the_other() {
         assert_eq!(
             request_data(Limit::Dc, 100),
-            [FF, FF, 0x3F, FF, FF, 0xC8, FF, FF]
+            [FF, FF, FF, FF, FF, 0xC8, FF, FF]
         );
         assert_eq!(
             request_data(Limit::Ac, 50),
-            [FF, FF, 0x3F, FF, 0x64, FF, FF, FF]
+            [FF, FF, FF, FF, 0x64, FF, FF, FF]
         );
     }
 
