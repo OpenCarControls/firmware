@@ -2,20 +2,21 @@
 //! discovery reply and the handshake rate limit.
 
 use core_interface::{
-    BLE_TX_CHANNEL, ChannelLink, CommandKind, FrameOutcome, Initiator, InitiatorSession,
-    LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE, LAN_PROBE_BYTES,
-    LAN_REPLY_BYTES, LanConnection, MAX_HANDSHAKE_INITS_PER_SECOND, Transport, VehicleStatePayload,
-    add_paired_phone, approve_can_read_write, can_access_state_update, clear_paired_phones,
-    confirm_car_fingerprint, confirm_car_identity, device_identity, handle_ble_message, init,
-    lan_accept, lan_close, lan_discovery_reply, lan_frame_length_ok, lan_mdns_announcement,
-    lan_mdns_instance_name, lan_mdns_response, lan_mdns_txt, lan_receive_frame, lan_should_close,
-    lan_try_next_frame, newest_session, on_frame, proto, publish_single_state,
-    report_command_availability_at, reset_can_access_for_tests, reset_client_keys_for_tests,
-    reset_command_availability_for_tests, reset_device_identity_for_tests, reset_lan_for_tests,
-    reset_latest_ble_state_for_tests, reset_phone_trust_for_tests,
-    reset_phone_validation_for_tests, reset_secure_channel_for_tests, restore_device_identity,
-    revoke_car_identity, route_single_response, set_can_dev_write_unlocked, set_can_read_only,
-    set_lan_address, set_random_source, validate_phone_for_tests,
+    Availability, BLE_TX_CHANNEL, ChannelLink, CommandKind, FrameOutcome, Initiator,
+    InitiatorSession, LAN_MAX_CLIENTS, LAN_MAX_REPLIES_PER_SECOND, LAN_MDNS_SERVICE,
+    LAN_PROBE_BYTES, LAN_REPLY_BYTES, LanConnection, MAX_HANDSHAKE_INITS_PER_SECOND, Rejection,
+    Transport, VehicleStatePayload, add_paired_phone, approve_can_read_write,
+    can_access_state_update, clear_paired_phones, confirm_car_fingerprint, confirm_car_identity,
+    device_identity, handle_ble_message, init, lan_accept, lan_close, lan_discovery_reply,
+    lan_frame_length_ok, lan_mdns_announcement, lan_mdns_instance_name, lan_mdns_response,
+    lan_mdns_txt, lan_receive_frame, lan_should_close, lan_try_next_frame, newest_session,
+    on_frame, proto, publish_single_state, report_command_availability_at,
+    reset_can_access_for_tests, reset_client_keys_for_tests, reset_command_availability_for_tests,
+    reset_device_identity_for_tests, reset_lan_for_tests, reset_latest_ble_state_for_tests,
+    reset_phone_trust_for_tests, reset_phone_validation_for_tests, reset_secure_channel_for_tests,
+    restore_device_identity, revoke_car_identity, route_single_response,
+    set_can_dev_write_unlocked, set_can_read_only, set_lan_address, set_random_source,
+    validate_phone_for_tests,
 };
 use embassy_time::Instant;
 use prost::Message as _;
@@ -206,8 +207,12 @@ fn vehicle_states(msgs: &[proto::DeviceToApp]) -> Vec<proto::VehicleState> {
 }
 
 fn report_available() {
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], now());
-    report_command_availability_at(CommandKind::Advanced, &[(2, State::Available)], now());
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], now());
+    report_command_availability_at(
+        CommandKind::Advanced,
+        &[(2, Availability::Available)],
+        now(),
+    );
 }
 
 fn publish_state() {
@@ -323,6 +328,30 @@ fn a_new_session_gets_the_system_state_then_the_basic_vehicle_state() {
     assert!(owner.receive_all().is_empty());
     publish_state();
     assert_eq!(vehicle_states(&owner.receive_all()).len(), 1);
+}
+
+#[test]
+fn a_session_gets_the_reasons_of_the_basic_commands_only_for_a_validated_phone() {
+    boot();
+    let driving = Rejection::Unmet("command rejected: the car is driving");
+    let entries = [(1, Availability::Unavailable(driving))];
+    report_command_availability_at(CommandKind::Basic, &entries, now());
+    report_command_availability_at(CommandKind::Advanced, &entries, now());
+
+    let owner = connect(OWNER_STATIC);
+    let systems = system_states(&owner.receive_all());
+    // A single-client build has one slot.
+    lan_close(owner.conn);
+    let availability = systems[0].command_availability.as_ref().unwrap();
+    assert_eq!(
+        availability.basic_unavailable_reasons[&1],
+        "The car is driving."
+    );
+    assert!(availability.advanced_unavailable_reasons.is_empty());
+
+    let second = system_states(&connect(SECOND_STATIC).receive_all());
+    let availability = second[0].command_availability.as_ref().unwrap();
+    assert!(availability.basic_unavailable_reasons.is_empty());
 }
 
 #[test]

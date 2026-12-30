@@ -1,9 +1,10 @@
 use core_interface::{
-    BLE_TX_CHANNEL, COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS,
-    approve_can_read_write, command_availability_at, confirm_car_fingerprint, confirm_car_identity,
-    init, proto, publish_command_availability, report_command_availability_at,
-    resend_command_availability, reset_can_access_for_tests, reset_command_availability_for_tests,
-    revoke_car_identity, set_can_dev_write_unlocked, set_can_read_only,
+    Availability, BLE_TX_CHANNEL, COMMAND_AVAILABILITY_REPEAT_MS, CommandKind, REPORT_MAX_AGE_MS,
+    Rejection, approve_can_read_write, command_availability_at, confirm_car_fingerprint,
+    confirm_car_identity, init, proto, publish_command_availability,
+    report_command_availability_at, resend_command_availability, reset_can_access_for_tests,
+    reset_command_availability_for_tests, revoke_car_identity, set_can_dev_write_unlocked,
+    set_can_read_only,
 };
 use proto::CommandAvailabilityState as State;
 
@@ -51,6 +52,8 @@ fn sent_availability() -> Option<proto::CommandAvailability> {
     }
 }
 
+const DRIVING: Rejection = Rejection::Unmet("command rejected: the car is driving");
+
 fn state(code: i32) -> State {
     State::try_from(code).unwrap()
 }
@@ -68,10 +71,17 @@ fn a_report_is_published_as_reported_while_read_write() {
     read_write();
     report_command_availability_at(
         CommandKind::Basic,
-        &[(1, State::Available), (2, State::Unavailable)],
+        &[
+            (1, Availability::Available),
+            (2, Availability::Unavailable(DRIVING)),
+        ],
         1_000,
     );
-    report_command_availability_at(CommandKind::Advanced, &[(1, State::Available)], 1_000);
+    report_command_availability_at(
+        CommandKind::Advanced,
+        &[(1, Availability::Available)],
+        1_000,
+    );
     assert!(publish_command_availability(1_000));
     let sent = sent_availability().expect("availability");
     assert_eq!(state(sent.basic[&1]), State::Available);
@@ -82,7 +92,7 @@ fn a_report_is_published_as_reported_while_read_write() {
 #[test]
 fn everything_is_unavailable_while_read_only() {
     boot();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     let shown = command_availability_at(1_000).unwrap();
     assert_eq!(state(shown.basic[&1]), State::Unavailable);
 }
@@ -92,7 +102,7 @@ fn an_unsupported_command_stays_unsupported_while_read_only() {
     boot();
     report_command_availability_at(
         CommandKind::Basic,
-        &[(1, State::Available), (2, State::Unsupported)],
+        &[(1, Availability::Available), (2, Availability::Unsupported)],
         1_000,
     );
     let shown = command_availability_at(1_000).unwrap();
@@ -103,7 +113,7 @@ fn an_unsupported_command_stays_unsupported_while_read_only() {
 #[test]
 fn a_report_that_is_too_old_is_not_trusted() {
     read_write();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     let fresh = command_availability_at(1_000 + REPORT_MAX_AGE_MS).unwrap();
     assert_eq!(state(fresh.basic[&1]), State::Available);
     let old = command_availability_at(1_000 + REPORT_MAX_AGE_MS + 1).unwrap();
@@ -113,17 +123,17 @@ fn a_report_that_is_too_old_is_not_trusted() {
 #[test]
 fn a_change_is_published_at_once_and_an_unchanged_state_only_after_the_repeat() {
     read_write();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     assert!(publish_command_availability(1_000));
     assert!(sent_availability().is_some());
 
     // Unchanged: nothing until the repeat interval has passed.
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 2_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 2_000);
     assert!(!publish_command_availability(2_000));
     assert!(BLE_TX_CHANNEL.try_receive().is_err());
     report_command_availability_at(
         CommandKind::Basic,
-        &[(1, State::Available)],
+        &[(1, Availability::Available)],
         1_000 + COMMAND_AVAILABILITY_REPEAT_MS,
     );
     assert!(publish_command_availability(
@@ -133,7 +143,11 @@ fn a_change_is_published_at_once_and_an_unchanged_state_only_after_the_repeat() 
 
     // A change goes out at once.
     let now = 1_000 + COMMAND_AVAILABILITY_REPEAT_MS + 100;
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Unavailable)], now);
+    report_command_availability_at(
+        CommandKind::Basic,
+        &[(1, Availability::Unavailable(DRIVING))],
+        now,
+    );
     assert!(publish_command_availability(now));
     let sent = sent_availability().unwrap();
     assert_eq!(state(sent.basic[&1]), State::Unavailable);
@@ -142,7 +156,7 @@ fn a_change_is_published_at_once_and_an_unchanged_state_only_after_the_repeat() 
 #[test]
 fn going_read_only_is_published_without_a_new_report() {
     read_write();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     assert!(publish_command_availability(1_000));
     drain_tx();
 
@@ -155,7 +169,7 @@ fn going_read_only_is_published_without_a_new_report() {
 #[test]
 fn resend_publishes_again_even_if_unchanged() {
     read_write();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     assert!(publish_command_availability(1_000));
     drain_tx();
     assert!(!publish_command_availability(1_100));
@@ -167,7 +181,7 @@ fn resend_publishes_again_even_if_unchanged() {
 #[test]
 fn a_full_queue_is_retried_on_the_next_call() {
     read_write();
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_000);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_000);
     for _ in 0..4 {
         BLE_TX_CHANNEL
             .try_send(proto::DeviceToApp::default())
@@ -183,10 +197,83 @@ fn a_new_report_replaces_the_previous_one_for_that_kind() {
     read_write();
     report_command_availability_at(
         CommandKind::Basic,
-        &[(1, State::Available), (2, State::Available)],
+        &[(1, Availability::Available), (2, Availability::Available)],
         1_000,
     );
-    report_command_availability_at(CommandKind::Basic, &[(1, State::Available)], 1_100);
+    report_command_availability_at(CommandKind::Basic, &[(1, Availability::Available)], 1_100);
     let shown = command_availability_at(1_100).unwrap();
     assert_eq!(shown.basic.len(), 1);
+}
+
+#[test]
+fn an_unavailable_command_carries_the_vehicles_reason() {
+    read_write();
+    report_command_availability_at(
+        CommandKind::Basic,
+        &[
+            (1, Availability::Available),
+            (2, Availability::Unavailable(DRIVING)),
+            (3, Availability::Unsupported),
+        ],
+        1_000,
+    );
+    report_command_availability_at(
+        CommandKind::Advanced,
+        &[(1, Availability::Unavailable(Rejection::StaleState))],
+        1_000,
+    );
+    let shown = command_availability_at(1_000).unwrap();
+    assert_eq!(
+        shown
+            .basic_unavailable_reasons
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [(2, "The car is driving.".to_string())]
+    );
+    assert_eq!(
+        shown.advanced_unavailable_reasons[&1],
+        "Car state is out of date (car asleep or CAN bus silent)."
+    );
+}
+
+#[test]
+fn a_command_held_back_by_the_device_carries_no_reason() {
+    read_write();
+    let entries = [(1, Availability::Unavailable(DRIVING))];
+    report_command_availability_at(CommandKind::Basic, &entries, 1_000);
+    report_command_availability_at(CommandKind::Advanced, &entries, 1_000);
+    let reasons = |now_ms| {
+        let shown = command_availability_at(now_ms).unwrap();
+        shown.basic_unavailable_reasons.len() + shown.advanced_unavailable_reasons.len()
+    };
+    assert_eq!(reasons(1_000), 2);
+    assert_eq!(
+        reasons(1_000 + REPORT_MAX_AGE_MS + 1),
+        0,
+        "the vehicle stopped"
+    );
+    set_can_read_only(true);
+    assert_eq!(reasons(1_000), 0, "read-only");
+}
+
+#[test]
+fn a_reason_that_changes_is_published_at_once() {
+    read_write();
+    let report = |rejection| {
+        report_command_availability_at(
+            CommandKind::Basic,
+            &[(1, Availability::Unavailable(rejection))],
+            1_000,
+        );
+    };
+    report(DRIVING);
+    assert!(publish_command_availability(1_000));
+    drain_tx();
+    report(Rejection::NoCarData);
+    assert!(publish_command_availability(1_100));
+    let sent = sent_availability().unwrap();
+    assert_eq!(
+        sent.basic_unavailable_reasons[&1],
+        "No data from the car yet."
+    );
 }
