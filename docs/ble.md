@@ -22,8 +22,6 @@ The splitting and reassembly logic is plain code in `core_interface::ble` (`chun
 What keeps messages within the limit:
 *   **State updates:** each vehicle crate has a `worst_case_state_update_fits_ble_message` test that builds the state update through `core_interface::ble_state_update` with every field at its longest encoding and checks it against `BLE_MAX_MESSAGE_BYTES`. Adding fields to a vehicle's state fails that test before it can fail on a car.
 
-The E-GMP 12 V battery voltage and the four tire pressures are decoded into `EgmpCarState` but not in the proto yet; fragmentation removes the one-packet limit that kept them out.
-
 ## Device name
 Configurable base name via `[hardware.esp.ble] device_name` in `config.toml` (default `"OpenCar"`). At runtime `ble_transport_task` appends a 2-byte MAC suffix using `build_ble_device_name(base, mac)` → `"{base}-{mac[4]:02X}{mac[5]:02X}"` (e.g. `"OpenCar-ABCD"`). The result is stored in a `StaticCell<heapless::String<33>>` for the `'static` lifetime required by `PeripheralConfig`.
 
