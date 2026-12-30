@@ -823,9 +823,6 @@ pub async fn handle_can_frame(frame: CanFrame) {
                 state.tire_pressure_unit = tire_pressure_unit(m.tire_pressure_unit());
             }
             m_can::Messages::TirePressures(m) => {
-                // UNCONFIRMED: front right and rear right are assumed from the usual order, as they
-                // were never set apart from each other (see the DBC). Front left and rear left were
-                // checked against the cluster.
                 let unit = state.tire_pressure_unit;
                 state.front_left_tire_pressure_kpa =
                     tire_pressure_kpa(m.tire_pressure_fl_raw(), unit)
