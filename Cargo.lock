@@ -347,6 +347,8 @@ version = "0.1.0"
 dependencies = [
  "dbc-codegen",
  "prost-build",
+ "prost-types",
+ "toml 1.1.0+spec-1.1.0",
 ]
 
 [[package]]
@@ -4015,6 +4017,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "virtual-car-controller"
 version = "0.1.0"
 dependencies = [
+ "build-utils",
  "bytes",
  "core-interface",
  "critical-section",

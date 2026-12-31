@@ -21,7 +21,52 @@ fn main() -> Result<()> {
     generate_wifi_constants()?;
     generate_sealed_state_constants()?;
     generate_firmware_update_constants()?;
+    generate_command_constants()?;
 
+    Ok(())
+}
+
+/// How long and how many commands are remembered to ignore repeats (`[commands]`, see the
+/// contracts' `docs/commands.md`).
+fn generate_command_constants() -> Result<()> {
+    let toml_str = std::fs::read_to_string("../contracts/opencar/core/v1/transport.toml")
+        .expect("Failed to read contracts/opencar/core/v1/transport.toml");
+    let transport: toml::Value = toml::from_str(&toml_str).expect("Failed to parse transport.toml");
+    let commands = transport
+        .get("commands")
+        .expect("transport.toml is missing [commands]; update the contracts submodule");
+    let int = |table: &toml::Value, key: &str| {
+        table
+            .get(key)
+            .and_then(|v| v.as_integer())
+            .filter(|v| *v > 0)
+            .unwrap_or_else(|| panic!("transport.toml is missing positive integer commands {key}"))
+    };
+    let window_ms = int(commands, "dedupe_window_seconds") * 1_000;
+    let capacity = int(commands, "dedupe_capacity");
+    let timeouts = commands
+        .get("response_timeout_ms")
+        .expect("transport.toml is missing [commands.response_timeout_ms]");
+    for transport in ["ble", "lan", "mqtt"] {
+        assert!(
+            int(timeouts, transport) < window_ms,
+            "transport.toml: the app may resend a command after {transport}'s response timeout, \
+             when the device has already forgotten it"
+        );
+    }
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("commands.rs"),
+        format!(
+            "// @generated — do not edit. Source: contracts/opencar/core/v1/transport.toml\n\
+             /// How many recent commands are remembered. The oldest is forgotten first.\n\
+             pub const DEDUPE_CAPACITY: usize = {capacity};\n\
+             /// How long a command is remembered: longer than the app waits for a response\n\
+             /// before giving up on resending, and than the broker takes to redeliver after a\n\
+             /// reconnect.\n\
+             pub const DEDUPE_WINDOW_MS: u64 = {window_ms};\n"
+        ),
+    )?;
     Ok(())
 }
 

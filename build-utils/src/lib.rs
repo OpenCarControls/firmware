@@ -2,6 +2,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+mod command_delivery;
+pub use command_delivery::check_command_delivery;
+
 pub fn compile_car_contracts(car_name: &str) {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let workspace_dir = PathBuf::from(manifest_dir).join("..").join("..");
@@ -17,6 +20,7 @@ pub fn compile_car_contracts(car_name: &str) {
         prost_build::Config::new()
             .compile_protos(&[proto_path], &[workspace_dir.join("contracts/opencar")])
             .expect("Failed to compile protobuf files");
+        check_command_delivery(car_name);
     }
 
     // 2. Compile all DBCs (if the dbc directory exists)
