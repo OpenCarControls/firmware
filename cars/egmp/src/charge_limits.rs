@@ -480,9 +480,13 @@ mod tests {
         s.request(change(Limit::Dc, 70, 3), at(0)).unwrap();
         assert_eq!(s.request(change(Limit::Dc, 60, 4), at(0)), Err(BUSY));
 
-        let (_, first) = run(&mut s, 0..1_500, (80, 100));
+        // Up to the AC limit's confirmation: the DC one starts right after it.
+        let (frames, first) = run(&mut s, 0..1_210, (80, 100));
+        assert_eq!(frames.len(), usize::from(BURST_FRAMES));
+        assert_eq!(frames[0].1, request_data(Limit::Ac, 80));
         assert_eq!(first, [(1_200, ((Transport::Ble, 1), Ok(())))]);
-        let (frames, second) = run(&mut s, 1_500..3_500, (80, 70));
+        let (frames, second) = run(&mut s, 1_210..3_500, (80, 70));
+        assert_eq!(frames.len(), usize::from(BURST_FRAMES));
         assert_eq!(frames[0].1, request_data(Limit::Dc, 70));
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].1, ((Transport::Ble, 3), Ok(())));
