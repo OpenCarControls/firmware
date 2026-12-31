@@ -47,7 +47,8 @@ const MAX_PERCENT: u32 = 100;
 const STEP_PERCENT: u32 = 10;
 
 pub(crate) const BUSY: &str = "the car is still applying the last charge limit change";
-pub(crate) const NOT_APPLIED: &str = "the car did not change its charge limit";
+/// Not "did not change": with the car off, it can take the change without reporting it.
+pub(crate) const NOT_APPLIED: &str = "the car did not confirm the new charge limit";
 pub(crate) const SILENT: &str = "the car stopped answering";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
