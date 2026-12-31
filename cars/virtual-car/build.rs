@@ -15,5 +15,6 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed={}", meta.display());
 
     prost_build::compile_protos(&[&proto], &[&contracts])?;
+    build_utils::check_command_delivery("virtual_car");
     Ok(())
 }

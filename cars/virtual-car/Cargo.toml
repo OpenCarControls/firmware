@@ -15,6 +15,7 @@ log = { workspace = true }
 portable-atomic = { workspace = true }
 
 [build-dependencies]
+build-utils = { path = "../../build-utils" }
 prost-build = { workspace = true }
 
 [dev-dependencies]

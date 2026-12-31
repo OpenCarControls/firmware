@@ -6,4 +6,6 @@ publish = false
 
 [dependencies]
 prost-build = { workspace = true }
+prost-types = "0.14.3"
+toml = { workspace = true }
 dbc-codegen = "0.3.0"

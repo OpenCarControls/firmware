@@ -1,11 +1,11 @@
 //! Duplicate command detection.
 //!
-//! The app may resend a command with the same `message_id` (after switching transport,
-//! or reconnecting), and the broker redelivers an MQTT QoS 1 message it didn't see
-//! acknowledged. A command must not run twice because of that, so the dispatchers drop
-//! a command whose (source, `message_id`) pair they saw recently, across both
-//! transports, without answering it: the app then reports the result as unknown and
-//! re-reads the state.
+//! The app may resend a command that sets a target value with the same `message_id`
+//! (after switching transport or reconnecting, see the contracts' `docs/commands.md`),
+//! and the broker redelivers an MQTT QoS 1 message it didn't see acknowledged. A command
+//! must not run twice because of that, so the dispatchers drop a command whose (source,
+//! `message_id`) pair they saw recently, across both transports, without answering it:
+//! the app then reports the result as unknown and re-reads the state.
 //!
 //! The source is the transport-verified one, never the app's: the BLE address, or the
 //! secure channel client's ID, which for a phone is the same `ble:` ID. So a command
@@ -17,12 +17,8 @@ use core::cell::RefCell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-/// How many recent commands are remembered. The oldest is forgotten first.
-pub const DEDUPE_CAPACITY: usize = 16;
-/// How long a command is remembered: longer than the app waits for a response before
-/// resending on another transport, and than the broker takes to redeliver after a
-/// reconnect.
-pub const DEDUPE_WINDOW_MS: u64 = 5 * 60 * 1_000;
+// `DEDUPE_CAPACITY` and `DEDUPE_WINDOW_MS`, from `[commands]` in `transport.toml`.
+include!(concat!(env!("OUT_DIR"), "/commands.rs"));
 
 struct Seen {
     source: Vec<u8>,
