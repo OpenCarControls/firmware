@@ -78,47 +78,7 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED"
 
-          # If core-interface changed, every testable crate must run.
-          if echo "$CHANGED" | grep -q '^core-interface/'; then
-            echo "Core changed — running all tests"
-            # Collect every crate under cars/ that has a Cargo.toml
-            PKGS=$(find cars -name "Cargo.toml" -exec \
-              cargo metadata --no-deps --manifest-path {} --format-version 1 2>/dev/null \; \
-              | python3 -c "
-          import json, sys
-          for line in sys.stdin:
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  d = json.loads(line)
-                  for p in d.get('packages', []):
-                      print(p['name'])
-              except Exception:
-                  pass
-          ")
-            # Include core-interface itself and both board host-test crates
-            PKGS="core-interface board-pc board-esp $PKGS"
-          else
-            # Only the vehicle platforms whose source tree changed.
-            PKGS=""
-            for manifest in $(find cars -name "Cargo.toml"); do
-              dir=$(dirname "$manifest")
-              if echo "$CHANGED" | grep -q "^$dir/"; then
-                name=$(cargo metadata --no-deps --manifest-path "$manifest" \
-                  --format-version 1 2>/dev/null \
-                  | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['packages'][0]['name'])" \
-                  2>/dev/null)
-                [ -n "$name" ] && PKGS="$PKGS $name"
-              fi
-            done
-            # Include board crates if their source changed
-            echo "$CHANGED" | grep -q '^boards/pc/'  && PKGS="board-pc $PKGS"
-            echo "$CHANGED" | grep -q '^boards/esp/' && PKGS="board-esp $PKGS"
-          fi
-
-          # Deduplicate and trim
-          PKGS=$(echo "$PKGS" | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs)
+          PKGS=$(echo "$CHANGED" | python3 .github/ci/crates_to_test.py)
           echo "Packages to test: $PKGS"
           echo "packages=$PKGS" >> "$GITHUB_OUTPUT"
 

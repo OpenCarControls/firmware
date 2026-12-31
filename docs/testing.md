@@ -27,10 +27,10 @@ Test results are reported via semihosting — no defmt or RTT involved. The temp
 See [Architecture](architecture.md#no_std--test-gating-pattern) for how crates compile on the host for testing.
 
 ## CI
-The `test` job in `.github/workflows/ci.yml` uses git diff to detect which crate directories changed and runs only the affected packages:
-*   Changes to `boards/pc/` trigger `board-pc` tests.
-*   Changes to `boards/esp/` trigger `board-esp` tests.
-*   Changes to `core-interface/` trigger all four crates.
+The `test` job in `.github/workflows/ci.yml` runs the tests of the crates a change affects, picked from the git diff by `.github/ci/crates_to_test.py`:
+*   A change in a crate's directory (`cars/<car>/`, `boards/pc/`, `boards/esp/`) runs that crate's tests.
+*   A change to what the crates share (`core-interface/`, `build-utils/`, the `contracts` pin, the workspace `Cargo.toml`/`Cargo.lock`, `ci.yml` or `.github/ci/`) runs them all.
+*   xtask's tests run in the lint job, on every change.
 
 The `build-and-lint` job runs `cargo xtask clippy` and `cargo xtask build` for each board (`esp`, `pc`) and each affected vehicle platform, using `config.toml.example`. For `esp` it also lints and builds `.github/ci/esp-lte.toml` (an ESP32-S3 on WiFi and LTE), so the TLS code and the dual uplink are checked on Xtensa. Clippy runs with `-D warnings` (also `cargo clippy --package xtask` in the lint job, which runs xtask's own tests too), so any lint fails CI. A platform is affected when its `cars/<platform>/` directory changed. Changes to shared code (`core-interface/`, `boards/`, `build-utils/`, `xtask/`, `hardware-profiles/`, the `contracts` pin, the workspace `Cargo.toml`/`Cargo.lock`, `config.toml.example`, `ci.yml`, or the CI actions and configs in `.github/actions/` and `.github/ci/`) check every platform. The ESP jobs cache the Xtensa toolchain (in `.github/actions/install-xtensa`), keyed on the `esp-rs/rust-build` release that action pins `espup` to. The pin is held back while a newer release breaks the Xtensa link; the action says why. A new push to a PR cancels that PR's previous CI run.
 Their check names change with the platforms, so branch protection requires the summary `Build & Lint` job instead, which passes only when formatting, platform detection and every build-and-lint run passed (or no platform needed building).
