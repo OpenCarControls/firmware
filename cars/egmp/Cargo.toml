@@ -14,6 +14,7 @@ embedded-can = { workspace = true }
 prost = { workspace = true }
 bytes = { workspace = true }
 embassy-executor = { workspace = true }
+embassy-futures = { workspace = true }
 embassy-sync = { workspace = true }
 embassy-time = { workspace = true }
 log = { workspace = true }
@@ -26,7 +27,6 @@ build-utils = { path = "../../build-utils" }
 # `CommandAuthorization::for_tests`, for the preconditioning session's tests.
 core-interface = { workspace = true, features = ["test-utils"] }
 critical-section = { workspace = true }
-embassy-futures = { workspace = true }
 # The host time driver, for tests that read the clock.
 embassy-time = { workspace = true, features = ["std"] }
 # Supplies `__pender` for the host tests.

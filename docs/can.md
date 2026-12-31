@@ -244,6 +244,16 @@ The method is available in Ready with such a source (`ValidationMethod::is_avail
 
 The same display shows battery preconditioning's progress (below) whenever no validation code is shown; a code always comes first.
 
+## E-GMP charge limits
+`ChargeLimitCommand` (basic) sets the AC or the DC charge limit (`cars/egmp/src/charge_limits.rs`). The frames are those of an EV6 log of limits changed on the screen, and an EV6 takes them from the device, for both limits.
+
+*   **The burst.** What the head unit sends when a limit is changed on its screen: three CHARGE_LIMIT_REQUEST (0x4C5) frames `FF FF FF FF <ac> <dc> FF FF`, about 40 ms apart, then three with every byte `FF`, about 30 ms apart (the device sends all six 40 ms apart). Nothing is sent on 0x4C5 between changes. A limit is in 0.5 % steps (`A0` is 80 %), and `FF` leaves it unchanged. The screen changes one limit per burst, so the device does too.
+*   **Byte 2.** Ioniq 5 logs ([Ioniq5_CAN](https://github.com/tylerharvey/Ioniq5_CAN)) have the same frame in Ready. Only two changes made remotely, with the car off and just woken, have `3F` in byte 2, with both limits in one frame. `3F` probably marks a remote request, so the device doesn't send it, and nothing depends on the car model.
+*   **The answer.** The car reports both limits in CHARGE_LIMITS (0x151). In the EV6 logs the new limit shows there 0.03 to 0.6 s after the first request; the frame is sent every 0.6 s. The change is done once the new limit has shown for 1 s after the burst, so that a single report isn't enough. That is a precaution: no log shows a limit going back by itself. Without it after 5 s the burst is sent once more, as the car can ignore a request (seen twice in an Ioniq 5 log), then the command fails, before the app stops waiting (15 s). The car stops sending CHARGE_LIMITS shortly after it is turned off (0.2 to 18 s in the EV6 logs), so a change made then fails even when the car takes it ([firmware#164](https://github.com/OpenCarControls/firmware/issues/164)).
+*   **One at a time.** A change to the other limit waits for the running one, and fails with it. A second change to the same limit is refused.
+*   **A sleeping bus.** The change is driven by received frames, so nothing is sent on a silent bus, and it is given up after 7 s without a frame, so nothing goes out when the car wakes up. On an Ioniq 5 these frames had no effect on a sleeping car.
+*   **Frames.** They act on the car, so they are command frames, sent with the authorization of the command.
+
 ## E-GMP battery preconditioning
 `BatteryPreconditioningCommand` (advanced, BLE only) starts and stops a manual preconditioning session (`cars/egmp/src/preconditioning.rs`). The protocol is [wicant-i-precondition](https://github.com/L1Z3/wicant-i-precondition)'s, in its single-bus ("parallel") mode and its "Once" behaviour. Checked on an EV6 from the M-CAN tap (2026-11-11): a start, the copies keeping it on, the car's own preconditioning refusing the command, and a stop, which took effect at once. The retries and the failed start weren't seen, since the car took every start.
 
